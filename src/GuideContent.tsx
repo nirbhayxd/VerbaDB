@@ -94,7 +94,7 @@ export default function GuideContent({ c }: { c: Colors }) {
     <div>
       <div style={{ marginBottom: "24px", padding: "12px 14px", background: c.bg, border: `1px solid ${c.border}`, borderRadius: "8px", fontSize: "13px", color: c.textMuted, lineHeight: 1.8 }}>
         <strong style={{ color: c.text }}>In this guide:</strong> 1 Basics · 2 Viewing &amp; searching · 3 Conditions · 4 Adding rows · 5 Updating ·
-        6 Deleting · 7 Same-name rows · 8 "All" &amp; bulk changes · 9 Columns · 10 Undo &amp; Redo · 11 Safety · 12 Cheat sheet · 13 Messages · 14 Limits
+        6 Deleting · 7 Same-name rows · 8 "All" &amp; bulk changes · 9 Columns · 10 Hashing &amp; salting · 11 Undo &amp; Redo · 12 Safety · 13 Cheat sheet · 14 Messages · 15 Limits
       </div>
 
       {/* ---------- 1 ---------- */}
@@ -388,8 +388,114 @@ export default function GuideContent({ c }: { c: Colors }) {
         />
       </Section>
 
+      {/* ---------- 10 HASHING ---------- */}
+      <Section id="g-hash" title="10. Hashing, salting and verifying">
+        <P>
+          A <strong>hash</strong> is a one-way fingerprint of a value. It is what you should store instead of a real password: the original text can't be read back from it, but you can check
+          later whether a typed password matches. VerbaDB can create hashes while you add or change rows, convert a whole column of plain text into hashes, and verify a password against a stored hash.
+          The work is done on your own computer. The secret is never sent anywhere except as a hash into your database.
+        </P>
+        <P><strong>Hash while adding or changing a row</strong></P>
+        <Table
+          head={["You type", "What happens"]}
+          rows={[
+            [<Code>set password of 13 to hash "secret" with bcrypt</Code>, "Stores a bcrypt hash. The salt is built into the result."],
+            [<Code>add username sara password hash "secret" with argon2id</Code>, "A new row whose password is an argon2id hash."],
+            [<Code>set password of 13 to secret hashed with sha256 salted</Code>, "A fast digest with a random salt (see below)."],
+            [<Code>set password of 13 to sha256(secret)</Code>, <>Function style also works: <Code>md5(...)</Code>, <Code>sha512(...)</Code> and so on.</>],
+            [<Code>set password of 13 to hash(secret, sha3-256)</Code>, "Another way to name the algorithm."],
+            [<Code>set api_key of 13 to hash "k" with hmac sha256 key "my-key"</Code>, "A keyed hash (HMAC)."],
+          ]}
+        />
+        <P><strong>Hash a column that already holds plain text</strong></P>
+        <Table
+          head={["You type", "What happens"]}
+          rows={[
+            [<Code>hash password of 13 with bcrypt</Code>, "Replaces that row's readable password with its hash."],
+            [<Code>hash all passwords with argon2id</Code>, "Every row, each hashed from its own value, with its own salt."],
+            [<Code>hash password where city is paris with sha256 salted</Code>, "Only the rows that match."],
+            [<Code>hash password of nirbhay with bcrypt cost 14</Code>, "Choose the cost."],
+          ]}
+        />
+        <List
+          items={[
+            <>Each row is hashed from <strong>its own current value</strong>. Empty values and values that already look hashed are skipped, so nothing is hashed twice.</>,
+            <>A warning explains that hashing is one-way and shows how many rows will change. Nothing runs until you confirm.</>,
+            <>The table needs a primary key. Limits per command: 500 rows for slow password hashes, 5,000 rows for fast digests.</>,
+            <>Undo puts the old readable values back, but only for this session. Keep a backup.</>,
+          ]}
+        />
+        <P><strong>Check a password against a stored hash (read-only)</strong></P>
+        <Table
+          head={["You type", "What happens"]}
+          rows={[
+            [<Code>verify password of 13 is "secret"</Code>, "Shows ✓ matches or ✗ does not match. The algorithm is detected automatically."],
+            [<Code>check password of sara matches "secret" with bcrypt</Code>, "Same, naming the algorithm."],
+            [<Code>verify password of 13 is secret with sha256 salt suffix pepper "p"</Code>, "For salted or peppered fast digests, repeat the same settings."],
+          ]}
+        />
+        <P><strong>Algorithms you can use</strong></P>
+        <Table
+          head={["Type", "Say", "Use it for"]}
+          rows={[
+            ["Password hashes (recommended)", <><Code>argon2id</Code>, <Code>bcrypt</Code>, <Code>scrypt</Code>, <Code>pbkdf2</Code> (also <Code>pbkdf2-sha512</Code>), <Code>argon2i</Code>, <Code>argon2d</Code></>, "Storing passwords. Slow on purpose, salted automatically."],
+            ["Fast digests", <><Code>sha256</Code>, <Code>sha512</Code>, <Code>sha384</Code>, <Code>sha224</Code>, <Code>sha3-256</Code> (also 224/384/512), <Code>blake3</Code>, <Code>blake2b</Code>, <Code>blake2s</Code>, <Code>keccak256</Code>, <Code>ripemd160</Code>, <Code>sha512-256</Code></>, "Checksums, fingerprints, de-duplication. Not for passwords."],
+            ["Broken digests", <><Code>md5</Code>, <Code>sha1</Code></>, "Only for matching old data. Never for passwords."],
+            ["Keyed hashes", <><Code>hmac sha256</Code>, <Code>hmac sha512</Code>, <Code>hmac sha1</Code>, <Code>hmac md5</Code>, <Code>hmac sha384</Code></>, "Signatures that need a secret key: add key \"...\"."],
+          ]}
+        />
+        <P>Names are forgiving: <Code>SHA-256</Code>, <Code>sha_256</Code>, <Code>sha 256</Code>, <Code>argon2</Code> (= argon2id) and <Code>blowfish</Code> (= bcrypt) all work. If you don't name an algorithm, VerbaDB asks. It never picks one for you.</P>
+
+        <P><strong>Salt, pepper and settings</strong></P>
+        <Table
+          head={["Add this", "Meaning"]}
+          rows={[
+            [<><Code>salted</Code> or <Code>with salt</Code></>, "A random salt, different for every value, so identical passwords get different hashes. Fast digests only. Password hashes always salt themselves."],
+            [<Code>salt length 32</Code>, "Salt size in bytes (8 to 64). The default is 16."],
+            [<><Code>salt prefix</Code> / <Code>salt suffix</Code></>, "Put the salt before (default) or after the password when hashing."],
+            [<Code>salt "fixed text"</Code>, "Use your own salt. The same salt for every row is weaker, so a random salt is better."],
+            [<Code>salt in password_salt</Code>, "Store the salt in a column you name."],
+            [<Code>pepper "secret"</Code>, "A secret kept outside the database. The password is first run through HMAC-SHA256 with the pepper. You must give the same pepper to verify."],
+            [<Code>key "secret"</Code>, "The key for an HMAC."],
+            [<><Code>cost 12</Code> / <Code>rounds 12</Code></>, "bcrypt (4 to 15) and scrypt (10 to 17, a power of two)."],
+            [<Code>iterations 600000</Code>, "pbkdf2 rounds, or argon2 passes."],
+            [<><Code>memory 64mb</Code>, <Code>parallelism 2</Code></>, "argon2 memory (kb / mb / gb) and lanes."],
+            [<><Code>as base64</Code>, <Code>as hex</Code>, <Code>as base64url</Code></>, "Output format for fast digests (hex is the default)."],
+          ]}
+        />
+        <Table
+          head={["Algorithm", "Default settings"]}
+          rows={[
+            ["bcrypt", "cost 12"],
+            ["argon2id / argon2i / argon2d", "memory 19,456 KiB, 2 passes, 1 lane"],
+            ["scrypt", "cost 15 (N = 32,768), r = 8, p = 1"],
+            ["pbkdf2-sha256 / sha512 / sha1", "600,000 / 210,000 / 1,300,000 iterations"],
+          ]}
+        />
+        <P><strong>Where the salt is stored</strong></P>
+        <List
+          items={[
+            <>Password hashes (argon2, bcrypt, scrypt, pbkdf2) put the salt and settings <strong>inside the stored text</strong>, so one column is enough.</>,
+            <>For a salted fast digest, VerbaDB fills a salt column automatically if your table has one called <Code>&lt;column&gt;_salt</Code> (such as <Code>password_salt</Code>) or just <Code>salt</Code>. Without one, the salt is stored inside the value like <Code>$sha256$s=...$digest</Code>.</>,
+            <>Undo restores the salt column together with the hash.</>,
+          ]}
+        />
+        <List
+          items={[
+            <>Put passwords in <strong>quotes</strong> when they contain spaces or special characters: <Code>hash "my p@ss word" with bcrypt</Code>. To type a quote inside, double it: <Code>"it's ""ok"""</Code>.</>,
+            <>One typed hash is one fixed value, so it can't be used on many rows at once. To hash many rows, use <Code>hash &lt;column&gt; ...</Code> so each row gets its own salt.</>,
+            <>bcrypt reads only the first 72 bytes of a password. Longer values are refused, or add a pepper.</>,
+            <>The column must hold text. Hashes are text, not numbers.</>,
+            <>The secret you type stays visible in the command bar until the command finishes. It is cleared after a successful run and never written to the Debug log. Statements that contain readable old values are hidden in the log when you Undo.</>,
+          ]}
+        />
+        <Callout kind="warn">
+          Hashing is <strong>not encryption</strong>: a hash can't be turned back into the original. Use argon2id, bcrypt, scrypt or pbkdf2 for passwords. MD5, SHA-1 and plain SHA-256 are far too fast. Test a new hash format with your login code before converting production data, and keep a backup.
+        </Callout>
+      </Section>
+
       {/* ---------- 10 ---------- */}
-      <Section id="g-undo" title="10. Undo and Redo">
+      <Section id="g-undo" title="11. Undo and Redo">
         <P>Use the curved arrows at the top left, or type <Code>undo</Code> / <Code>redo</Code>.</P>
         <Table
           head={["Action", "Undo does"]}
@@ -414,7 +520,7 @@ export default function GuideContent({ c }: { c: Colors }) {
       </Section>
 
       {/* ---------- 11 ---------- */}
-      <Section id="g-safety" title="11. Built-in safety rules">
+      <Section id="g-safety" title="12. Built-in safety rules">
         <Table
           head={["Situation", "What VerbaDB does"]}
           rows={[
@@ -434,7 +540,7 @@ export default function GuideContent({ c }: { c: Colors }) {
       </Section>
 
       {/* ---------- 12 ---------- */}
-      <Section id="g-cheat" title="12. Cheat sheet">
+      <Section id="g-cheat" title="13. Cheat sheet">
         <Table
           head={["I want to...", "Type"]}
           rows={[
@@ -454,13 +560,16 @@ export default function GuideContent({ c }: { c: Colors }) {
             ["Add a column", <Code>add column city varchar(100)</Code>],
             ["Rename a column", <Code>rename column city to town</Code>],
             ["Remove a column", <Code>drop column city</Code>],
+            ["Store a password safely", <Code>set password of 20 to hash "secret" with argon2id</Code>],
+            ["Hash a whole column", <Code>hash all passwords with bcrypt</Code>],
+            ["Check a password", <Code>verify password of 20 is "secret"</Code>],
             ["Reverse my last change", <Code>undo</Code>],
           ]}
         />
       </Section>
 
       {/* ---------- 13 ---------- */}
-      <Section id="g-errors" title="13. Messages you may see">
+      <Section id="g-errors" title="14. Messages you may see">
         <Table
           head={["Message", "What it means / what to do"]}
           rows={[
@@ -473,18 +582,26 @@ export default function GuideContent({ c }: { c: Colors }) {
             ["Safety Block: ...", "VerbaDB refused to protect your data. The message says why. Nothing was changed."],
             ["0 rows were changed", "The row matched but the value was already the same."],
             ["... is the primary key", "ID columns cannot be changed or dropped from here."],
+            ["Which hashing algorithm?", <>Name one: <Code>hash "secret" with bcrypt</Code>.</>],
+            ["... creates and stores its own random salt", "Remove the salt option. bcrypt, argon2, scrypt and pbkdf2 salt automatically."],
+            ["... needs a key", <>HMAC needs: <Code>with hmac sha256 key "my-key"</Code>.</>],
+            ["... can't store a hash", "Pick a text column for the hash."],
+            ["... many rows would all get the same hash and salt", <>Use <Code>hash &lt;column&gt; where ... with bcrypt</Code> so each row is hashed from its own value.</>],
+            ["Nothing to hash: ... already look hashed", "Those values are empty or are already hashes. Nothing was changed."],
+            ["✗ does not match", "The password, pepper, salt position or algorithm differs from what was used when hashing."],
             ["Undo stopped at step X", "Something failed midway. Fix the cause (for example reconnect) and click Undo again to continue."],
           ]}
         />
       </Section>
 
       {/* ---------- 14 ---------- */}
-      <Section id="g-limits" title="14. What is not supported yet">
+      <Section id="g-limits" title="15. What is not supported yet">
         <List
           items={[
             <>Raw SQL that changes data. Only plain-English commands and read-only <Code>select</Code> statements are accepted.</>,
             <>Creating, renaming or dropping tables and databases, joins, and commands that span more than one table.</>,
             <>Changing a column's type, adding several rows in one command, and editing the primary key.</>,
+            <>Reversible encryption (AES and similar). Hashing is one-way by design.</>,
             <>One command changes one table. Updates can set several columns at once.</>,
             <>Very large changes: above the size limits in section 8 and section 9 VerbaDB refuses rather than risk an Undo that cannot restore everything.</>,
           ]}

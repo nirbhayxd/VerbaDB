@@ -3,11 +3,11 @@
 // EDIT THE CONSTANTS BELOW before you ship.
 
 const APP_NAME = "VerbaDB";
-const OWNER = "[Nirbhay Rodpalkar / Sarthak Tandel]";
-const CONTACT_EMAIL = "[nirbhayrodpalkar14@gmail.com]";
-const JURISDICTION = "[India/ Maharashtra]"; 
-const EFFECTIVE_DATE = "[09-12-2026]"; 
-const VERSION = "1.0";
+const OWNER = "[YOUR NAME / COMPANY]";
+const CONTACT_EMAIL = "[YOUR EMAIL]";
+const JURISDICTION = "[YOUR COUNTRY / STATE]"; // e.g. "Maharashtra, India"
+const EFFECTIVE_DATE = "[DATE]"; // e.g. "1 January 2027"
+const VERSION = "1.1";
 
 type Colors = { text: string; textMuted: string; danger: string; border: string };
 
@@ -172,7 +172,16 @@ const SECTIONS: Section[] = [
     ],
   },
   {
-    title: "22. Contact",
+    title: "22. Hashing, Salting & Security Features",
+    body: [
+      `${APP_NAME} includes tools that create hashes, salts and keyed hashes (HMAC), convert columns of readable values into hashes, and check values against stored hashes. These are tools only. We make no promise that they make your data or systems secure, that they meet any standard, law or audit requirement (for example PCI DSS, GDPR, HIPAA or SOC 2), or that they suit your purpose.`,
+      `You choose the algorithm, salt, pepper, key and cost settings. Some choices are weak. MD5, SHA-1 and unsalted or fast digests such as SHA-256 are not suitable for storing passwords. You are solely responsible for picking appropriate settings and for testing that the resulting hash format works with your own software before you convert real data.`,
+      `A hash cannot be turned back into the original value. If you replace readable values with hashes, the originals can only be recovered from your own backups or, during the same session, with Undo. We are not responsible for data that cannot be recovered, or for pepper or key values that you lose, because without them peppered or keyed hashes can no longer be verified.`,
+      `Passwords, peppers, keys and other secrets that you type are visible on your screen and in your clipboard or screen recordings while you use the Software. Keep them private. Hashing and verification run on your own computer. We do not receive them.`,
+    ],
+  },
+  {
+    title: "23. Contact",
     body: [
       `Questions about these Terms or privacy: ${CONTACT_EMAIL}.`,
     ],

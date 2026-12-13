@@ -5,7 +5,8 @@ import { AgGridReact } from "ag-grid-react";
 import type { Table } from "./types";
 import TermsContent from "./TermsContent";
 import GuideContent from "./GuideContent";
-import { parseCommand, ParseError, type Intent } from "./nlToSql";
+import { parseCommand, ParseError, applyHashResults, quoteLiteral, type Intent, type HashSpec } from "./nlToSql";
+import { hashValue, verifyValue, looksHashed, algoAdvice, isSlowAlgo, type HashOptions } from "./hashing";
 
 import "ag-grid-community/styles/ag-grid.css";
 import "ag-grid-community/styles/ag-theme-alpine.css";
@@ -14,8 +15,8 @@ import "./App.css";
 type DbType = "postgres" | "mysql" | "sqlite" | "custom";
 type Theme = "light" | "dark";
 
-const TERMS_URL = "https://verbadb.vercel.app/terms";
-const TERMS_STORAGE_KEY = "verbadb_terms_accepted_v1"; // bump the version (v2...) to ask everyone to accept again
+const TERMS_URL = "https://turtledb.nirbhayrodpalkar14.workers.dev/terms";
+const TERMS_STORAGE_KEY = "verbadb_terms_accepted_v2"; // bump the version (v3...) to ask everyone to accept again
 
 const hasAcceptedTerms = (): boolean => {
   try { return localStorage.getItem(TERMS_STORAGE_KEY) === "yes"; } catch { return false; }
@@ -32,7 +33,7 @@ const openExternal = async (url: string) => {
     try { window.open(url, "_blank"); } catch { /* ignore */ }
   }
 };
-type SqlHistory = { label: string, undoQueries: string[], redoQueries: string[], schemaChange?: boolean, undoFrom?: number, redoFrom?: number };
+type SqlHistory = { label: string, undoQueries: string[], redoQueries: string[], schemaChange?: boolean, undoFrom?: number, redoFrom?: number, sensitive?: boolean };
 
 class StepError extends Error {
   index: number;
@@ -308,17 +309,18 @@ export default function App() {
     }));
   }, [activeTable]);
 
-  const logAndExecute = async (query: string) => {
+  const logAndExecute = async (query: string, hide: boolean = false) => {
     const time = new Date().toLocaleTimeString();
+    const shown = hide ? "[statement hidden: it contains sensitive values]" : query.length > 400 ? query.slice(0, 400) + " ..." : query;
     try {
       const rowsAffected = await invoke<number>("execute_sql", { 
         config: { engine: dbType === "custom" ? "postgres" : dbType, url: configStr }, 
         query 
       });
-      setDebugLog(prev => [...prev, { time, type: 'info', query: `${query.length > 400 ? query.slice(0, 400) + " ..." : query} (${rowsAffected} rows affected)` }]);
+      setDebugLog(prev => [...prev, { time, type: 'info', query: `${shown} (${rowsAffected} rows affected)` }]);
       return rowsAffected;
     } catch (e) {
-      setDebugLog(prev => [...prev, { time, type: 'error', query: `${query.length > 400 ? query.slice(0, 400) + " ..." : query} | ERROR: ${e}` }]);
+      setDebugLog(prev => [...prev, { time, type: 'error', query: `${shown} | ERROR: ${hide ? "failed" : e}` }]);
       throw e;
     }
   };
@@ -383,6 +385,27 @@ export default function App() {
     return same;
   };
 
+  const toHashOptions = (spec: HashSpec): HashOptions => ({
+    algo: spec.algo, salt: spec.salt, pepper: spec.pepper, key: spec.key, cost: spec.cost,
+    iterations: spec.iterations, memory: spec.memory, parallelism: spec.parallelism, encoding: spec.encoding,
+  });
+
+  // Computes the hashes a command asked for and puts them into the command's SQL
+  const resolveHashes = async (it: Intent): Promise<{ intent: Intent, notes: string[] }> => {
+    if ((it.kind !== "insert" && it.kind !== "update") || !it.hashes || it.hashes.length === 0) return { intent: it, notes: [] };
+    const results: Record<number, { hash: string, salt?: string }> = {};
+    const notes: string[] = [];
+    for (const spec of it.hashes) {
+      setCommandOutput({ type: "success", msg: `Hashing with ${spec.algo}...` });
+      const r = await hashValue(spec.plain as string, toHashOptions(spec), spec.saltColumn ? "column" : "embedded");
+      results[spec.id] = { hash: r.hash, salt: r.salt };
+      notes.push(`Hashed with ${r.info}`);
+      const advice = algoAdvice(spec.algo);
+      if (advice) notes.push(advice);
+    }
+    return { intent: applyHashResults(it, results, (x) => quoteLiteral(engine, x)), notes };
+  };
+
   const handleRunCommand = async (confirmed: boolean = false, chosenRow?: any) => {
     if (!command.trim() || !configStr || !activeTable) return;
     setCommandOutput(null);
@@ -390,7 +413,11 @@ export default function App() {
     try {
       const table = activeTable;
       const pk = table.columns.find(c => c.is_primary_key)?.name || null;
-      const intent: Intent = parseCommand(command, { table: table.name, columns: table.columns, engine });
+      const parsed: Intent = parseCommand(command, { table: table.name, columns: table.columns, engine });
+      const resolved = await resolveHashes(parsed);
+      const intent: Intent = resolved.intent;
+      const hashNotes = resolved.notes;
+      const hasHashes = hashNotes.length > 0;
 
       // ---------------- UNDO / REDO typed as words ----------------
       if (intent.kind === "undo") { setCommand(""); await handleUndo(); return; }
@@ -409,6 +436,97 @@ export default function App() {
           setDebugLog(prev => [...prev, { time, type: "error", query: `${intent.sql} | ERROR: ${e}` }]);
           throw e;
         }
+        return;
+      }
+
+      // ---------------- VERIFY a password against its stored hash (read-only) ----------------
+      if (intent.kind === "verify") {
+        const found = await invoke<any[]>("query_rows", { config: dbConfig, table, query: intent.sql });
+        if (found.length === 0) throw new Error("No matching record found.");
+        const lines: string[] = [];
+        let allOk = true;
+        for (let i = 0; i < Math.min(found.length, 5); i++) {
+          const r = found[i];
+          const label = pk && r[pk] != null ? `${pk} ${r[pk]}` : `row ${i + 1}`;
+          const stored = r[intent.col];
+          if (stored === null || stored === undefined || String(stored) === "") { lines.push(`${label}: no value stored`); allOk = false; continue; }
+          const res = await verifyValue(intent.plain, String(stored), {
+            algo: intent.algo, pepper: intent.pepper, key: intent.key, encoding: intent.encoding,
+            salt: intent.saltColumn && r[intent.saltColumn] != null ? String(r[intent.saltColumn]) : undefined,
+            saltPosition: intent.saltPosition,
+          });
+          if (!res.ok) allOk = false;
+          lines.push(`${label}: ${res.ok ? "✓ matches" : "✗ does not match"}${res.algo ? ` (${res.algo})` : ""}${!res.ok && res.note ? ` - ${res.note}` : ""}`);
+        }
+        if (found.length > 5) lines.push(`(${found.length - 5} more matching rows were not checked)`);
+        setDebugLog(prev => [...prev, { time: new Date().toLocaleTimeString(), type: "info", query: `VERIFY ${intent.col} OF ${table.name} WHERE ${intent.where} (secret hidden)` }]);
+        setCommandOutput({ type: allOk ? "success" : "error", msg: lines.join("  ·  ") });
+        setCommand("");
+        return;
+      }
+
+      // ---------------- HASH an existing column (each row from its own current value) ----------------
+      if (intent.kind === "hashColumn") {
+        const spec = intent.spec;
+        const slow = isSlowAlgo(spec.algo);
+        const cap = slow ? 500 : 5000;
+        if (!pk) throw new Error("Safety Block: hashing a column needs a primary key so each row can be updated and undone. Nothing was changed.");
+        const rows = await invoke<any[]>("query_rows", {
+          config: dbConfig, table,
+          query: `SELECT * FROM ${table.name} WHERE ${intent.where} LIMIT ${cap + 1};`
+        });
+        if (rows.length === 0) throw new Error("No matching record found. Nothing was changed.");
+        if (rows.length > cap) {
+          throw new Error(`Safety Block: more than ${cap} rows. ${slow ? `${spec.algo} is slow on purpose, so the app limits it to ${cap} rows at a time.` : `The app limits this to ${cap} rows at a time.`} Narrow it with "where ...", or hash in batches. Nothing was changed.`);
+        }
+        if (rows.some(r => r[pk] == null)) throw new Error("Safety Block: some rows have no primary key value. Nothing was changed.");
+        const todo = rows.filter(r => r[intent.col] !== null && r[intent.col] !== undefined && String(r[intent.col]) !== "" && !looksHashed(String(r[intent.col])));
+        const skipped = rows.length - todo.length;
+        if (todo.length === 0) throw new Error(`Nothing to hash: all ${rows.length} matching value${rows.length === 1 ? " is" : "s are"} empty or already look hashed. Nothing was changed.`);
+
+        if (!confirmed) {
+          setPendingConfirm({
+            title: `This replaces ${todo.length} readable value${todo.length === 1 ? "" : "s"} in "${intent.col}" with ${spec.algo} hashes`,
+            message:
+              `A hash is one-way: the original text can never be read back from it. Undo can restore the old values, but only during this session. ` +
+              (skipped ? `${skipped} value${skipped === 1 ? "" : "s"} already look hashed and will be skipped. ` : "") +
+              (slow ? `${spec.algo} is slow on purpose, so this may take a while. ` : "") +
+              `Keep a backup.`,
+            sql: intent.sql
+          });
+          return;
+        }
+
+        const opts = toHashOptions(spec);
+        const saltCol = spec.saltColumn;
+        const executed: string[] = [];
+        const undoList: string[] = [];
+        try {
+          for (let i = 0; i < todo.length; i++) {
+            const r = todo[i];
+            setCommandOutput({ type: "success", msg: `Hashing ${i + 1} of ${todo.length} with ${spec.algo}...` });
+            const res = await hashValue(String(r[intent.col]), opts, saltCol ? "column" : "embedded");
+            const where = `${pk} = ${sqlLit(r[pk])}`;
+            const setSql = `${intent.col} = ${sqlLit(res.hash)}${saltCol ? `, ${saltCol} = ${sqlLit(res.salt ?? "")}` : ""}`;
+            const oldSql = `${intent.col} = ${sqlLit(r[intent.col])}${saltCol ? `, ${saltCol} = ${sqlLit(r[saltCol])}` : ""}`;
+            const stmt = `UPDATE ${table.name} SET ${setSql} WHERE ${where};`;
+            await logAndExecute(stmt);
+            executed.push(stmt);
+            undoList.push(`UPDATE ${table.name} SET ${oldSql} WHERE ${where};`);
+          }
+        } finally {
+          if (executed.length > 0) {
+            setUndoStack(prev => [...prev, { label: `Hashed ${intent.col} with ${spec.algo} in ${executed.length} row${executed.length === 1 ? "" : "s"}`, undoQueries: undoList, redoQueries: executed, sensitive: true }]);
+            setRedoStack([]);
+          }
+        }
+        const advice = algoAdvice(spec.algo);
+        setCommandOutput({
+          type: "success",
+          msg: `Hashed ${executed.length} value${executed.length === 1 ? "" : "s"} in "${intent.col}" with ${spec.algo}.${skipped ? ` Skipped ${skipped} that already looked hashed.` : ""}${advice ? ` ${advice}` : ""}`
+        });
+        setCommand("");
+        fetchTableData(table, page, pageSize, "");
         return;
       }
 
@@ -614,7 +732,7 @@ export default function App() {
       }
 
       if (undoQueries.length > 0) {
-        setUndoStack(prev => [...prev, { label: sqlQuery, undoQueries, redoQueries, schemaChange }]);
+        setUndoStack(prev => [...prev, { label: sqlQuery, undoQueries, redoQueries, schemaChange, sensitive: hasHashes }]);
         setRedoStack([]);
       }
 
@@ -623,7 +741,7 @@ export default function App() {
 
       setCommandOutput({
         type: warning ? "error" : "success",
-        msg: `Executed on DB: ${sqlQuery}${bulkCount > 0 ? ` (${totalAffected} rows)` : ""}${warning}`
+        msg: `Executed on DB: ${sqlQuery}${bulkCount > 0 ? ` (${totalAffected} rows)` : ""}${warning}${hasHashes ? `  ·  ${hashNotes.join(" ")}` : ""}`
       });
       setCommand("");
       fetchTableData(target, page, pageSize, "");
@@ -635,12 +753,12 @@ export default function App() {
   };
 
   // Runs statements in order, starting at `from`. If one fails, throws a StepError so the user can retry from that step.
-  const applyHistory = async (queries: string[], from: number, schemaChange?: boolean) => {
+  const applyHistory = async (queries: string[], from: number, schemaChange?: boolean, sensitive?: boolean) => {
     if (!activeTable) return 0;
     let missed = 0;
     for (let i = from; i < queries.length; i++) {
       try {
-        const n = await logAndExecute(queries[i]);
+        const n = await logAndExecute(queries[i], !!sensitive);
         if (schemaChange && i > 0 && n === 0) missed++;
       } catch (e) {
         throw new StepError(i, String(e).replace(/^Error:\s*/, ""));
@@ -657,7 +775,7 @@ export default function App() {
     const item = undoStack[undoStack.length - 1];
 
     try {
-      const missed = await applyHistory(item.undoQueries, item.undoFrom ?? 0, item.schemaChange);
+      const missed = await applyHistory(item.undoQueries, item.undoFrom ?? 0, item.schemaChange, item.sensitive);
       setUndoStack(prev => prev.slice(0, -1));
       setRedoStack(prev => [...prev, { ...item, undoFrom: 0 }]);
       setCommandOutput({
@@ -682,7 +800,7 @@ export default function App() {
     const item = redoStack[redoStack.length - 1];
 
     try {
-      await applyHistory(item.redoQueries, item.redoFrom ?? 0, item.schemaChange);
+      await applyHistory(item.redoQueries, item.redoFrom ?? 0, item.schemaChange, item.sensitive);
       setRedoStack(prev => prev.slice(0, -1));
       setUndoStack(prev => [...prev, { ...item, redoFrom: 0 }]);
       setCommandOutput({ type: "success", msg: `Re-applied: ${item.label}` });
