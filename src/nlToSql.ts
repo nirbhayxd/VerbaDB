@@ -8,18 +8,42 @@
 //   3. Identity conditions ("13", "nirbhay", "id 13") are "single" scope; anything wider is "set" scope.
 //      The app decides about confirmations, limits and Undo based on that scope.
 
+import { canonicalAlgo, isFastAlgo, isHmacAlgo, isSlowAlgo, type SaltSpec } from "./hashing";
+
 export type Engine = "postgres" | "mysql" | "sqlite";
 export type Col = { name: string; data_type: string; is_primary_key: boolean };
 export type Ctx = { table: string; columns: Col[]; engine: Engine };
 
 export type SetItem = { col: string; literal?: string; mult?: number; add?: number };
 
+/** A hash the app still has to compute. The SQL contains the placeholders __VBHASH_<id>__ / __VBSALT_<id>__. */
+export type HashSpec = {
+  id: number;
+  plain?: string;                 // missing when hashing the values already stored in a column
+  algo: string;
+  salt?: SaltSpec;
+  pepper?: string;
+  key?: string;
+  cost?: number;
+  iterations?: number;
+  memory?: number;
+  parallelism?: number;
+  encoding?: "hex" | "base64" | "base64url";
+  column: string;
+  saltColumn?: string;            // separate column that receives the salt
+};
+
 export type Intent =
   | { kind: "undo" }
   | { kind: "redo" }
   | { kind: "select"; sql: string; title: string }
-  | { kind: "insert"; table: string; columns: string[]; values: string[]; sql: string }
-  | { kind: "update"; table: string; sets: SetItem[]; where: string; scope: "single" | "set"; sql: string }
+  | { kind: "insert"; table: string; columns: string[]; values: string[]; sql: string; hashes?: HashSpec[] }
+  | { kind: "update"; table: string; sets: SetItem[]; where: string; scope: "single" | "set"; sql: string; hashes?: HashSpec[] }
+  | { kind: "hashColumn"; table: string; col: string; where: string; scope: "single" | "set"; spec: HashSpec; sql: string }
+  | {
+      kind: "verify"; table: string; col: string; where: string; plain: string; sql: string;
+      algo?: string; pepper?: string; key?: string; saltPosition?: "prefix" | "suffix"; encoding?: "hex" | "base64" | "base64url"; saltColumn?: string;
+    }
   | { kind: "delete"; table: string; where: string; scope: "single" | "set"; sql: string }
   | { kind: "addColumn"; table: string; name: string; sql: string }
   | { kind: "dropColumn"; table: string; name: string; sql: string }
@@ -249,7 +273,7 @@ const FILL = new Set([
   "where", "whose", "who", "which", "that", "with", "having", "if", "when", "whenever", "for", "of", "in", "on", "at", "from",
   "the", "a", "an", "this", "these", "those", "user", "users", "employee", "employees", "person", "people", "member", "members",
   "customer", "customers", "row", "rows", "record", "records", "entry", "entries", "item", "items", "named", "called", "has", "have",
-  "had", "is", "are", "'s", "matching", "match", "matches", "set", "please", "there", "table", "do", "does",
+  "had", "is", "are", "'s", "matching", "match", "matches", "set", "please", "there", "table", "do", "does", "column", "field", "values", "value",
 ]);
 const ALLW = new Set(["all", "everyone", "everybody", "everything", "every", "entire", "whole"]);
 
@@ -542,7 +566,7 @@ const ARITH_UP = new Set(["increase", "raise", "boost", "bump", "grow", "hike", 
 const ARITH_DOWN = new Set(["decrease", "reduce", "lower", "cut", "subtract", "deduct", "decrement", "discount"]);
 const ARITH_MULT: Record<string, number> = { double: 2, triple: 3, halve: 0.5 };
 const DELETE_V = new Set(["delete", "remove", "erase", "drop", "clear", "wipe", "purge", "truncate", "destroy", "discard"]);
-const ALL_VERBS = [...SELECT_V, ...INSERT_V, ...UPDATE_V, ...ARITH_UP, ...ARITH_DOWN, ...Object.keys(ARITH_MULT), ...DELETE_V, "rename", "undo", "redo"];
+const ALL_VERBS = [...SELECT_V, ...INSERT_V, ...UPDATE_V, ...ARITH_UP, ...ARITH_DOWN, ...Object.keys(ARITH_MULT), ...DELETE_V, "rename", "undo", "redo", "hash", "verify", "validate"];
 
 const EXAMPLES =
   `Try: "show all", "add first_name sara salary 4500", "set salary of 13 to 5000", "delete 13", "add column city text", or open the Guide for every command.`;
@@ -550,7 +574,33 @@ const EXAMPLES =
 /* =====================================================
    Entry point
 ===================================================== */
+let currentHashes: HashSpec[] = [];
+
+export function quoteLiteral(engine: Engine, s: string): string {
+  let out = s.replace(/'/g, "''");
+  if (engine === "mysql") out = out.replace(/\\/g, "\\\\");
+  return `'${out}'`;
+}
+
+/** Replaces the hash placeholders in an intent with the real (quoted) values the app computed. */
+export function applyHashResults(intent: Intent, results: Record<number, { hash: string; salt?: string }>, quote: (s: string) => string): Intent {
+  const fix = (str: string) =>
+    str
+      .replace(/__VBHASH_(\d+)__/g, (_m, id) => quote(results[Number(id)]?.hash ?? ""))
+      .replace(/__VBSALT_(\d+)__/g, (_m, id) => quote(results[Number(id)]?.salt ?? ""));
+  if (intent.kind === "insert") return { ...intent, sql: fix(intent.sql), values: intent.values.map(fix) };
+  if (intent.kind === "update") return { ...intent, sql: fix(intent.sql), sets: intent.sets.map((x) => (x.literal !== undefined ? { ...x, literal: fix(x.literal) } : x)) };
+  return intent;
+}
+
 export function parseCommand(text: string, ctx: Ctx): Intent {
+  currentHashes = [];
+  const intent = parseCommandInner(text, ctx);
+  if (currentHashes.length && (intent.kind === "insert" || intent.kind === "update")) return { ...intent, hashes: currentHashes };
+  return intent;
+}
+
+function parseCommandInner(text: string, ctx: Ctx): Intent {
   if (!ctx.table) throw new ParseError("Please select a table first.");
   let toks = stripPoliteness(tokenize(text));
   if (toks.length === 0) throw new ParseError("Type a command first.");
@@ -568,6 +618,12 @@ export function parseCommand(text: string, ctx: Ctx): Intent {
   }
 
   if (first === "rename") return parseRename(ctx, toks.slice(1));
+
+  // hashing: "hash password of 13 with bcrypt", "verify password of 13 is secret"
+  if (first === "hash" || first === "hashing") return parseHashColumn(ctx, toks.slice(1));
+  if (first === "verify" || first === "validate") return parseVerify(ctx, toks.slice(1));
+  if ((first === "check" || first === "test" || first === "compare") && toks.some((t) => t.k === "word" && ["matches", "match", "against", "correct", "valid"].includes(t.l)))
+    return parseVerify(ctx, toks.slice(1));
 
   if (INSERT_V.has(first) && first !== "new") {
     let k = 1;
@@ -813,6 +869,17 @@ function parseInsert(ctx: Ctx, toks: Tok[]): Intent {
   let i = 0;
   const push = (col: Col, vt: Tok[]) => {
     if (columns.includes(col.name)) throw new ParseError(`You gave ${col.name} twice.`);
+    const h = tryHashExpr(ctx, col, vt);
+    if (h) {
+      columns.push(col.name);
+      values.push(h.literal);
+      if (h.saltColumn) {
+        if (columns.includes(h.saltColumn)) throw new ParseError(`You gave ${h.saltColumn} yourself, but the hash already fills it with the salt.`);
+        columns.push(h.saltColumn);
+        values.push(h.saltLiteral as string);
+      }
+      return;
+    }
     columns.push(col.name);
     values.push(toLiteral(ctx, col, vt));
   };
@@ -839,8 +906,9 @@ function parseInsert(ctx: Ctx, toks: Tok[]): Intent {
     const vt: Tok[] = [];
     while (i < toks.length) {
       const x = toks[i];
+      if (isConn(x) && vt.length > 0 && hashExprStarted(vt) && isHashOptionStart(toks[i + 1])) { vt.push(x); i++; continue; }
       if (isConn(x) || x.k === "comma") break;
-      if (vt.length > 0 && colAt(ctx, toks, i)) break;
+      if (vt.length > 0 && colAt(ctx, toks, i) && !(hashExprStarted(vt) && isHashOptionStart(toks[i]))) break;
       vt.push(x); i++;
     }
     if (vt.length === 0) {
@@ -893,6 +961,15 @@ function parseUpdate(ctx: Ctx, toks: Tok[], verb: string): Intent {
       return;
     }
     if (vt.length === 0) throw new ParseError(`Missing the new value for ${col.name}. Example: set ${col.name} of 13 to 5.`);
+    const h = tryHashExpr(ctx, col, vt);
+    if (h) {
+      sets.push({ col: col.name, literal: h.literal });
+      if (h.saltColumn) {
+        if (sets.some((x) => x.col === h.saltColumn)) throw new ParseError(`You set ${h.saltColumn} yourself, but the hash already fills it with the salt.`);
+        sets.push({ col: h.saltColumn, literal: h.saltLiteral });
+      }
+      return;
+    }
     sets.push({ col: col.name, literal: toLiteral(ctx, col, vt) });
   };
 
@@ -917,6 +994,7 @@ function parseUpdate(ctx: Ctx, toks: Tok[], verb: string): Intent {
         while (j < t.length) {
           const x = t[j];
           if (x.k === "word" && VAL_STOP.has(x.l)) break;
+          if (x.k === "word" && x.l === "and" && hashExprStarted(t.slice(vs, j)) && isHashOptionStart(t[j + 1])) { j++; continue; }
           if (x.k === "word" && x.l === "and" && colAt(ctx, t, j + 1) && markerOrImplicit(ctx, t, j + 1 + (colAt(ctx, t, j + 1) as { len: number }).len, hasExplicitMarker, markerAt)) break;
           if (x.k === "comma" && colAt(ctx, t, j + 1)) break;
           j++;
@@ -956,6 +1034,9 @@ function parseUpdate(ctx: Ctx, toks: Tok[], verb: string): Intent {
   }
   const cr = parseCond(ctx, parts);
   if (cr.empty) throw new ParseError(`Which rows? Add "of 13", "where salary > 5000", or "all" to change every row.`);
+  if (currentHashes.length && cr.scope === "set") {
+    throw new ParseError(`A hash typed in a command is one fixed value, so many rows would all get the same hash and salt. To hash many rows, each from its own current value, use: hash ${currentHashes[0].column} where ... with ${currentHashes[0].algo}.`);
+  }
 
   const exprs = sets.map((s) => {
     const col = ctx.columns.find((c) => c.name === s.col) as Col;
@@ -1108,4 +1189,319 @@ function parseRename(ctx: Ctx, toks: Tok[]): Intent {
   if (nameToks.length === 0) throw new ParseError("What should the new name be?");
   const to = validName({ ...ctx, columns: ctx.columns.filter((x) => x !== c.col) }, nameToks.map((t) => t.raw).join(" "));
   return { kind: "renameColumn", table: ctx.table, from: c.col.name, to, sql: `ALTER TABLE ${ctx.table} RENAME COLUMN ${c.col.name} TO ${to};` };
+}
+
+
+/* =====================================================
+   HASHING: "hash secret with bcrypt", "hash column password ...", "verify password of 13 is secret"
+===================================================== */
+type HOpts = {
+  algo?: string; salt?: SaltSpec; noSalt?: boolean; pepper?: string; key?: string;
+  cost?: number; rounds?: number; iterations?: number; memory?: number; parallelism?: number;
+  encoding?: "hex" | "base64" | "base64url"; saltColumn?: string;
+};
+
+const HASH_OPT_START = new Set(["salt", "salted", "unsalted", "pepper", "peppered", "key", "cost", "rounds", "iterations", "iteration", "passes", "memory", "parallelism", "threads", "lanes", "encoding", "format", "output"]);
+const HASH_FILLER = new Set(["a", "an", "the", "random", "unique", "new", "fresh", "some", "per-row", "with"]);
+const ALGO_PREFIX_WORDS = new Set(["algorithm", "algo", "function", "method", "the", "a", "an"]);
+
+function isHashOptionStart(t?: Tok): boolean {
+  return !!t && t.k === "word" && (HASH_OPT_START.has(t.l) || t.l === "no" || t.l === "with");
+}
+function isHashWordTok(t?: Tok): boolean {
+  return !!t && t.k === "word" && (t.l === "hash" || t.l === "hashed" || t.l === "hashing");
+}
+/** True when the value tokens so far already contain "hash ...", "hashed" or "sha256(...)". */
+function hashExprStarted(toks: Tok[]): boolean {
+  if (toks.some(isHashWordTok)) return true;
+  return toks[0]?.k === "word" && !!canonicalAlgo(toks[0].l) && toks[1]?.k === "lp";
+}
+
+function readAlgoAt(toks: Tok[], i: number): { algo: string; len: number } | null {
+  for (let len = Math.min(3, toks.length - i); len >= 1; len--) {
+    const part = toks.slice(i, i + len);
+    if (part.some((t) => t.k !== "word" && t.k !== "num")) continue;
+    const a = canonicalAlgo(part.map((t) => t.raw).join("-"));
+    if (a) return { algo: a, len };
+  }
+  return null;
+}
+
+function numTok(t?: Tok): number | null {
+  return t && t.k === "num" && t.v !== undefined ? t.v : null;
+}
+
+function parseHashOptions(ctx: Ctx, toks: Tok[]): { opts: HOpts; rest: Tok[] } {
+  const opts: HOpts = {};
+  const rest: Tok[] = [];
+  const skipFill = (j: number) => { while (toks[j]?.k === "word" && HASH_FILLER.has(toks[j].l) && j + 1 < toks.length) j++; return j; };
+  let i = 0;
+  while (i < toks.length) {
+    const t = toks[i];
+    const l = t.k === "word" ? t.l : "";
+
+    // "with sha256", "using bcrypt", "by argon2id", "with salt", "with a random salt and pepper x"
+    if (["with", "using", "via", "by", "algorithm", "algo", "function", "method"].includes(l)) {
+      let j = i + 1;
+      while (toks[j]?.k === "word" && ALGO_PREFIX_WORDS.has(toks[j].l)) j++;
+      const a = readAlgoAt(toks, j);
+      if (a) { opts.algo = a.algo; i = j + a.len; continue; }
+      const j2 = skipFill(i + 1);
+      if (l === "with" && isHashOptionStart(toks[j2]) && toks[j2].l !== "with") { i = j2; continue; }
+      rest.push(t); i++; continue;
+    }
+    if (l === "and" || l === "plus" || t.raw === "+") {
+      const j = skipFill(i + 1);
+      if (readAlgoAt(toks, i + 1) || (isHashOptionStart(toks[j]) && toks[j].l !== "with")) { i = j; continue; }
+      rest.push(t); i++; continue;
+    }
+    if (HASH_FILLER.has(l) && l !== "with") {
+      const j = skipFill(i);
+      if (j > i && isHashOptionStart(toks[j])) { i = j; continue; }
+    }
+
+    if (l === "unsalted" || (l === "no" && toks[i + 1]?.l === "salt")) { opts.noSalt = true; i += l === "no" ? 2 : 1; continue; }
+
+    if (l === "salt" || l === "salted") {
+      const salt: SaltSpec = opts.salt ?? { mode: "random" };
+      let j = i + 1;
+      while (j < toks.length) {
+        const x = toks[j];
+        const xl = x.k === "word" ? x.l : "";
+        if (x.k === "str") { salt.mode = "fixed"; salt.value = x.raw; j++; continue; }
+        if (xl === "prefix" || xl === "before") { salt.position = "prefix"; j++; continue; }
+        if (xl === "suffix" || xl === "postfix" || xl === "after" || xl === "append") { salt.position = "suffix"; j++; continue; }
+        if ((xl === "length" || xl === "len" || xl === "size") && numTok(toks[j + 1]) !== null) { salt.length = numTok(toks[j + 1]) as number; j += 2; continue; }
+        if (x.k === "num" && /^(bytes?|chars?|characters?)$/.test(toks[j + 1]?.l ?? "")) { salt.length = x.v as number; j += 2; continue; }
+        if (xl === "random" || xl === "unique") { j++; continue; }
+        if (xl === "in" || xl === "into" || xl === "column") {
+          let k = j + 1;
+          if (toks[k]?.l === "column") k++;
+          const c = colAt(ctx, toks, k);
+          if (c) { opts.saltColumn = c.col.name; j = k + c.len; continue; }
+          break;
+        }
+        break;
+      }
+      opts.salt = salt;
+      i = j; continue;
+    }
+
+    if (l === "pepper" || l === "peppered" || l === "key") {
+      let j = i + 1;
+      if (toks[j]?.l === "with" || toks[j]?.l === "is" || toks[j]?.l === "=" ) j++;
+      const v = toks[j];
+      if (!v || v.k === "comma" || v.k === "lp" || v.k === "rp") throw new ParseError(`Say the ${l === "key" ? "key" : "pepper"} value, for example: ${l === "key" ? "key" : "pepper"} "my-secret".`);
+      if (l === "key") opts.key = v.raw; else opts.pepper = v.raw;
+      i = j + 1; continue;
+    }
+
+    if (["cost", "rounds", "iterations", "iteration", "passes", "pass", "memory", "mem", "parallelism", "threads", "lanes"].includes(l)) {
+      let j = i + 1;
+      if (toks[j]?.l === "of" || toks[j]?.l === "=" || toks[j]?.k === "op") j++;
+      const v = toks[j];
+      let n = numTok(v);
+      if (n === null && v?.k === "word") {
+        const m = v.l.match(/^(\d+)(kb|kib|mb|mib|gb|gib)?$/);
+        if (m) n = Number(m[1]) * (m[2] ? (/^k/.test(m[2]) ? 1 : /^m/.test(m[2]) ? 1024 : 1048576) : 1);
+      } else if (n !== null && v && /^(kb|kib|mb|mib|gb|gib)$/.test(toks[j + 1]?.l ?? "") && (l === "memory" || l === "mem")) {
+        const u = toks[j + 1].l;
+        n = n * (/^k/.test(u) ? 1 : /^m/.test(u) ? 1024 : 1048576);
+        j++;
+      }
+      if (n === null) throw new ParseError(`Give ${l} as a number, e.g. ${l} 12.`);
+      if (l === "cost") opts.cost = n;
+      else if (l === "rounds") opts.rounds = n;
+      else if (l === "iterations" || l === "iteration" || l === "passes" || l === "pass") opts.iterations = n;
+      else if (l === "memory" || l === "mem") opts.memory = n;
+      else opts.parallelism = n;
+      i = j + 1; continue;
+    }
+
+    if ((l === "encoding" || l === "format" || l === "output" || l === "as" || l === "in") ) {
+      let j = i + 1;
+      if (toks[j]?.k === "word" && ["encoding", "format", "output", "as"].includes(toks[j].l)) j++;
+      const e = (toks[j]?.k === "word" ? toks[j].l : "").replace(/[-_]/g, "");
+      if (e === "hex" || e === "base64" || e === "b64" || e === "base64url" || e === "b64url") {
+        opts.encoding = e === "hex" ? "hex" : e.endsWith("url") ? "base64url" : "base64";
+        i = j + 1; continue;
+      }
+    }
+
+    rest.push(t); i++;
+  }
+
+  // "rounds" means the work factor: log2 for bcrypt/scrypt, a count for pbkdf2/argon2
+  if (opts.rounds !== undefined) {
+    const a = opts.algo ?? "";
+    if (a === "bcrypt" || a === "scrypt") opts.cost = opts.cost ?? opts.rounds; else opts.iterations = opts.iterations ?? opts.rounds;
+  }
+  return { opts, rest };
+}
+
+const ALGO_HELP = "Passwords: argon2id, bcrypt, scrypt, pbkdf2. Fast digests: sha256, sha512, sha3-256, blake3, md5 ...";
+
+function autoSaltColumn(ctx: Ctx, col: Col): string | undefined {
+  const want = [norm(col.name) + "salt", norm(col.name.replace(/_?(hash|pass|password|pwd)$/i, "")) + "salt", "salt"];
+  for (const w of want) {
+    const hit = ctx.columns.find((c) => norm(c.name) === w && c.name !== col.name);
+    if (hit) return hit.name;
+  }
+  return undefined;
+}
+
+function checkHashCombo(col: Col, o: HOpts): string {
+  const algo = o.algo as string;
+  if (kindOf(col) !== "text") throw new ParseError(`${col.name} holds ${({ num: "number", bool: "true/false", date: "date", text: "text" } as Record<string, string>)[kindOf(col)]} values, so it can't store a hash. Hashes are text. Use a text column.`);
+  if (isHmacAlgo(algo)) {
+    if (!o.key) throw new ParseError(`${algo} needs a key. Example: ... with ${algo} key "my-key".`);
+    if (o.salt) throw new ParseError("HMAC uses a key instead of a salt.");
+  } else if (o.key) throw new ParseError(`A key is only used by HMAC. Say "with hmac sha256 key ..." or remove the key.`);
+  if (isSlowAlgo(algo) && o.salt) throw new ParseError(`${algo} creates and stores its own random salt automatically, so you don't need to ask for one.`);
+  if (isFastAlgo(algo) && (o.cost !== undefined || o.memory !== undefined || o.parallelism !== undefined || o.iterations !== undefined))
+    throw new ParseError(`${algo} is a plain digest with no cost settings. For adjustable cost use bcrypt, argon2id, scrypt or pbkdf2.`);
+  if (algo === "bcrypt" && (o.memory !== undefined || o.parallelism !== undefined || o.iterations !== undefined)) throw new ParseError("bcrypt only has a cost setting: cost 12.");
+  if (algo.startsWith("pbkdf2") && (o.cost !== undefined || o.memory !== undefined || o.parallelism !== undefined)) throw new ParseError("pbkdf2 only has an iterations setting: iterations 600000.");
+  if (algo.startsWith("argon2") && o.cost !== undefined) throw new ParseError("argon2 uses memory, iterations and parallelism instead of cost.");
+  if (algo === "scrypt" && (o.memory !== undefined || o.iterations !== undefined)) throw new ParseError("scrypt uses cost (log2 of N) and parallelism.");
+  if (isSlowAlgo(algo) && o.encoding) throw new ParseError(`${algo} always produces its own standard text format, so an encoding can't be chosen.`);
+  return algo;
+}
+
+function specFrom(col: Col, o: HOpts, saltColumn: string | undefined, plain?: string): HashSpec {
+  const spec: HashSpec = { id: currentHashes.length, algo: o.algo as string, column: col.name };
+  if (plain !== undefined) spec.plain = plain;
+  if (o.salt && !o.noSalt) spec.salt = o.salt;
+  if (o.pepper !== undefined) spec.pepper = o.pepper;
+  if (o.key !== undefined) spec.key = o.key;
+  if (o.cost !== undefined) spec.cost = o.cost;
+  if (o.iterations !== undefined) spec.iterations = o.iterations;
+  if (o.memory !== undefined) spec.memory = o.memory;
+  if (o.parallelism !== undefined) spec.parallelism = o.parallelism;
+  if (o.encoding) spec.encoding = o.encoding;
+  if (spec.salt && isFastAlgo(spec.algo) && saltColumn) spec.saltColumn = saltColumn;
+  return spec;
+}
+
+/** Recognises a hash expression in a value ("hash secret with bcrypt", "secret hashed with sha256 salted", "sha256(secret)"). */
+function tryHashExpr(ctx: Ctx, col: Col, vt: Tok[]): { literal: string; saltColumn?: string; saltLiteral?: string } | null {
+  const funcStyle = vt[0]?.k === "word" && !!canonicalAlgo(vt[0].l) && vt[1]?.k === "lp";
+  if (!vt.some(isHashWordTok) && !funcStyle) return null;
+
+  let plainToks: Tok[] = [];
+  let optToks: Tok[] = [];
+  let funcAlgo: string | undefined;
+  let preOpts: HOpts | null = null;
+
+  if (funcStyle || (isHashWordTok(vt[0]) && vt[1]?.k === "lp")) {
+    let depth = 0, close = -1;
+    for (let k = 1; k < vt.length; k++) {
+      if (vt[k].k === "lp") depth++;
+      if (vt[k].k === "rp") { depth--; if (depth === 0) { close = k; break; } }
+    }
+    if (close === -1) throw new ParseError("Close the bracket: hash(secret) or sha256(secret).");
+    let inner = vt.slice(2, close);
+    if (funcStyle) funcAlgo = canonicalAlgo(vt[0].l) as string;
+    else {
+      const comma = inner.findIndex((x) => x.k === "comma");
+      if (comma !== -1) {
+        const a = readAlgoAt(inner, comma + 1);
+        if (!a) throw new ParseError(`I don't know that algorithm. ${ALGO_HELP}`);
+        funcAlgo = a.algo;
+        inner = inner.slice(0, comma);
+      }
+    }
+    plainToks = inner;
+    optToks = vt.slice(close + 1);
+  } else {
+    const parsed = parseHashOptions(ctx, vt.filter((x) => !isHashWordTok(x)));
+    plainToks = parsed.rest;
+    preOpts = parsed.opts;
+  }
+
+  let opts: HOpts;
+  if (preOpts) opts = preOpts;
+  else {
+    const parsed = parseHashOptions(ctx, optToks);
+    opts = parsed.opts;
+    if (parsed.rest.length) throw new ParseError(`I didn't understand "${joinTokens(parsed.rest)}" after the hash. ${ALGO_HELP}`);
+    if (funcAlgo) opts.algo = funcAlgo;
+  }
+  if (funcAlgo && !opts.algo) opts.algo = funcAlgo;
+
+  const plain = joinTokens(plainToks);
+  if (!plain) throw new ParseError(`What should I hash? Example: set ${col.name} of 13 to hash "secret123" with bcrypt.`);
+  if (!opts.algo) throw new ParseError(`Which hashing algorithm? Example: hash "secret123" with bcrypt. ${ALGO_HELP} (If you meant plain text that contains the word "hash", put the whole value in quotes.)`);
+  checkHashCombo(col, opts);
+  const saltColumn = opts.salt && isFastAlgo(opts.algo) ? opts.saltColumn ?? autoSaltColumn(ctx, col) : undefined;
+  if (opts.saltColumn && !saltColumn) throw new ParseError("That salt column doesn't exist.");
+  const spec = specFrom(col, opts, saltColumn, plain);
+  currentHashes.push(spec);
+  return {
+    literal: `__VBHASH_${spec.id}__`,
+    saltColumn: spec.saltColumn,
+    saltLiteral: spec.saltColumn ? `__VBSALT_${spec.id}__` : undefined,
+  };
+}
+
+/** hash password of 13 with bcrypt   |   hash column password where city paris with sha256 salted   |   hash all passwords with argon2id */
+function parseHashColumn(ctx: Ctx, toks: Tok[]): Intent {
+  const { opts, rest } = parseHashOptions(ctx, toks);
+  let idx = -1;
+  let found: { col: Col; len: number } | null = null;
+  for (let k = 0; k < rest.length; k++) {
+    const c = colAt(ctx, rest, k);
+    if (c) { found = c; idx = k; break; }
+  }
+  if (!found) {
+    const w = rest.find((x) => x.k === "word" && !FILL.has(x.l) && !ALLW.has(x.l));
+    if (w && rest.length > 0 && !/^\d+$/.test(w.raw)) throw unknownColumn(ctx, w.raw);
+    throw new ParseError(`Which column should I hash? Example: hash password of 13 with bcrypt. Columns: ${colList(ctx)}.`);
+  }
+  const col = found.col;
+  if (col.is_primary_key) throw new ParseError(`${col.name} is the primary key. It can't be hashed.`);
+  if (!opts.algo) throw new ParseError(`Which hashing algorithm? Example: hash ${col.name} of 13 with bcrypt. ${ALGO_HELP}`);
+  checkHashCombo(col, opts);
+  const condToks = [...rest.slice(0, idx), ...rest.slice(idx + found.len)];
+  const cr = parseCond(ctx, condToks);
+  if (cr.empty) throw new ParseError(`Which rows? Example: hash ${col.name} of 13 with ${opts.algo}, or: hash all ${col.name} with ${opts.algo}.`);
+  const saltColumn = opts.salt && isFastAlgo(opts.algo) ? opts.saltColumn ?? autoSaltColumn(ctx, col) : undefined;
+  if (opts.saltColumn && !saltColumn) throw new ParseError("That salt column doesn't exist.");
+  const spec = specFrom(col, opts, saltColumn);
+  return {
+    kind: "hashColumn", table: ctx.table, col: col.name, where: cr.sql, scope: cr.scope, spec,
+    sql: `HASH ${col.name} OF ${ctx.table} WHERE ${cr.sql} USING ${spec.algo}`,
+  };
+}
+
+/** verify password of 13 is secret123   |   check password of nirbhay matches "my pass" with bcrypt pepper "x" */
+function parseVerify(ctx: Ctx, toks: Tok[]): Intent {
+  const { opts, rest } = parseHashOptions(ctx, toks);
+  const mi = rest.findIndex((x) => (x.k === "word" && ["is", "matches", "match", "equals", "against", "to", "correct", "valid"].includes(x.l)) || (x.k === "op" && x.l === "="));
+  if (mi === -1) throw new ParseError(`Say the password to check. Example: verify password of 13 is "secret123".`);
+  const target = rest.slice(0, mi);
+  const plainToks = rest.slice(mi + 1).filter((x, k) => !(k === 0 && x.k === "word" && (x.l === "the" || x.l === "this")));
+  let idx = -1;
+  let found: { col: Col; len: number } | null = null;
+  for (let k = 0; k < target.length; k++) {
+    const c = colAt(ctx, target, k);
+    if (c) { found = c; idx = k; break; }
+  }
+  if (!found) throw new ParseError(`Which column holds the hash? Example: verify password of 13 is "secret123". Columns: ${colList(ctx)}.`);
+  const plain = joinTokens(plainToks);
+  if (!plain) throw new ParseError(`Say the password to check. Example: verify ${found.col.name} of 13 is "secret123".`);
+  const cr = parseCond(ctx, [...target.slice(0, idx), ...target.slice(idx + found.len)]);
+  if (cr.empty) throw new ParseError(`Which row? Example: verify ${found.col.name} of 13 is "secret123".`);
+  const intent: Intent = {
+    kind: "verify", table: ctx.table, col: found.col.name, where: cr.sql, plain,
+    sql: `SELECT * FROM ${ctx.table} WHERE ${cr.sql} LIMIT 6;`,
+  };
+  if (opts.algo) intent.algo = opts.algo;
+  if (opts.pepper !== undefined) intent.pepper = opts.pepper;
+  if (opts.key !== undefined) intent.key = opts.key;
+  if (opts.salt?.position) intent.saltPosition = opts.salt.position;
+  if (opts.encoding) intent.encoding = opts.encoding;
+  const sc = opts.saltColumn ?? autoSaltColumn(ctx, found.col);
+  if (sc) intent.saltColumn = sc;
+  return intent;
 }
