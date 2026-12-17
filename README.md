@@ -29,14 +29,14 @@ Whether you are a beginner who doesn't know SQL, or a senior developer who wants
 
 ## ✨ Key Features
 
-- 🧠 **Natural Language Commands**: Type `delete user 13` or `set salary of 13 to 5000` instead of writing complex SQL queries.
-- 📊 **Excel-Like Grid**: Powered by AG Grid, supporting virtual scrolling (handle trillions of rows without crashing), inline editing, and server-side pagination.
-- 🛡️ **Safety Guards**: If you try to delete a user by name (e.g., `delete john`) and there are multiple "Johns", the app will block the action and force you to use their unique ID to prevent accidental data loss.
-- 🔐 **Built-in Cryptography**: Hash or encrypt sensitive data (like passwords) directly from the command bar using industry-standard algorithms (Argon2id, bcrypt, SHA-256, etc.) before it ever touches the database.
-- ⏪ **True SQL Undo / Redo**: A custom history engine that reverses your database changes. If you accidentally delete a row, clicking "Undo" generates the exact `INSERT` SQL to bring it back.
-- 🌗 **GitHub Themes**: Beautiful, native-feeling Light and Dark modes inspired by GitHub's design system.
-- 🔌 **Multi-Database Support**: Connect seamlessly to PostgreSQL, MySQL/MariaDB, and SQLite.
-- 🔒 **100% Local**: Your database credentials and data never leave your machine. No telemetry, no cloud.
+-  **Natural Language Commands**: Type `delete user 13` or `set salary of 13 to 5000` instead of writing complex SQL queries.
+-  **Excel-Like Grid**: Powered by AG Grid, supporting virtual scrolling (handle trillions of rows without crashing), inline editing, and server-side pagination.
+-  **Safety Guards**: If you try to delete a user by name (e.g., `delete john`) and there are multiple "Johns", the app will block the action and force you to use their unique ID to prevent accidental data loss.
+-  **Built-in Cryptography**: Hash or encrypt sensitive data (like passwords) directly from the command bar using industry-standard algorithms (Argon2id, bcrypt, SHA-256, etc.) before it ever touches the database.
+-  **True SQL Undo / Redo**: A custom history engine that reverses your database changes. If you accidentally delete a row, clicking "Undo" generates the exact `INSERT` SQL to bring it back.
+-  **GitHub Themes**: Beautiful, native-feeling Light and Dark modes inspired by GitHub's design system.
+-  **Multi-Database Support**: Connect seamlessly to PostgreSQL, MySQL/MariaDB, and SQLite.
+-  **100% Local**: Your database credentials and data never leave your machine. No telemetry, no cloud.
 
 ---
 
@@ -55,7 +55,7 @@ VerbaDB is split into two main parts:
 
 ---
 
-## 🚀 Installation (For Regular Users)
+##  Installation (For Regular Users)
 
 You don't need to know how to code to use VerbaDB. 
 
@@ -70,7 +70,7 @@ You don't need to know how to code to use VerbaDB.
 
 ---
 
-## 💻 Getting Started (For Developers)
+##  Getting Started (For Developers)
 
 Want to contribute, modify the code, or build it from source? Follow these steps:
 
