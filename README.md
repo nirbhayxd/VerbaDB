@@ -67,30 +67,3 @@ You don't need to know how to code to use VerbaDB.
 3. Install, launch, agree to the terms, and connect your database!
 
 > **⚠️ WARNING:** VerbaDB executes raw SQL. **If you delete your database while running a command using this app, we are not responsible for it.** Always create a backup of your database before performing destructive operations.
-
----
-
-##  Getting Started (For Developers)
-
-Want to contribute, modify the code, or build it from source? Follow these steps:
-
-### Prerequisites
-Make sure you have installed:
-- [Node.js](https://nodejs.org/) (v18 or higher)
-- [Rust](https://www.rust-lang.org/tools/install) (via rustup)
-- [Tauri Prerequisites](https://tauri.app/v1/guides/getting-started/prerequisites) for your OS.
-
-### Setup
-
-```bash
-# 1. Clone the repository
-git clone https://github.com/nirbhayxd/VerbaDB.git
-
-# 2. Navigate into the project
-cd VerbaDB
-
-# 3. Install frontend dependencies
-npm install
-
-# 4. Run the app in development mode
-npm run tauri dev
