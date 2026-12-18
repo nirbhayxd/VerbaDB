@@ -27,7 +27,7 @@ Whether you are a beginner who doesn't know SQL, or a senior developer who wants
 
 ---
 
-## ✨ Key Features
+##  Key Features
 
 -  **Natural Language Commands**: Type `delete user 13` or `set salary of 13 to 5000` instead of writing complex SQL queries.
 -  **Excel-Like Grid**: Powered by AG Grid, supporting virtual scrolling (handle trillions of rows without crashing), inline editing, and server-side pagination.
