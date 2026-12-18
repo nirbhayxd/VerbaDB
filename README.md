@@ -4,8 +4,8 @@
 
 **The Open-Source Database Manager.**
 
-VerbaDB is a modern desktop application that lets you interact with your databases using natural language. 
-Forget complex SQL syntax—just tell the app what to do, and it translates your words into safe, actionable SQL.
+VerbaDB is a modern desktop application that lets you interact with your databases using natural language.
+Forget complex SQL syntax — tell the app what to do, and it translates your words into safe, actionable SQL.
 
 [![Tauri](https://img.shields.io/badge/Tauri-2.0-24C8DB?style=for-the-badge&logo=tauri&logoColor=white)](https://tauri.app/)
 [![React](https://img.shields.io/badge/React-19-61DAFB?style=for-the-badge&logo=react&logoColor=black)](https://reactjs.org/)
@@ -19,51 +19,112 @@ Forget complex SQL syntax—just tell the app what to do, and it translates your
 
 ## 📖 What is VerbaDB?
 
-VerbaDB is not just another database GUI. It is a bridge between human language and raw SQL. 
+VerbaDB is not just another database GUI. It is a bridge between human language and raw SQL.
 
-Built with **Rust** for native performance and **React** for a beautiful UI, VerbaDB provides an Excel-like spreadsheet interface to view and edit your data, while packing a powerful AI-like parser in the command bar.
+Built with **Rust** for native performance and **React** for a beautiful UI, VerbaDB provides an Excel-like spreadsheet interface to view your data, while a local natural-language parser turns plain English instructions into SQL queries.
 
-Whether you are a beginner who doesn't know SQL, or a senior developer who wants to save time, VerbaDB makes database management incredibly fast and safe.
-
----
-
-##  Key Features
-
--  **Natural Language Commands**: Type `delete user 13` or `set salary of 13 to 5000` instead of writing complex SQL queries.
--  **Excel-Like Grid**: Powered by AG Grid, supporting virtual scrolling (handle trillions of rows without crashing), inline editing, and server-side pagination.
--  **Safety Guards**: If you try to delete a user by name (e.g., `delete john`) and there are multiple "Johns", the app will block the action and force you to use their unique ID to prevent accidental data loss.
--  **Built-in Cryptography**: Hash or encrypt sensitive data (like passwords) directly from the command bar using industry-standard algorithms (Argon2id, bcrypt, SHA-256, etc.) before it ever touches the database.
--  **True SQL Undo / Redo**: A custom history engine that reverses your database changes. If you accidentally delete a row, clicking "Undo" generates the exact `INSERT` SQL to bring it back.
--  **GitHub Themes**: Beautiful, native-feeling Light and Dark modes inspired by GitHub's design system.
--  **Multi-Database Support**: Connect seamlessly to PostgreSQL, MySQL/MariaDB, and SQLite.
--  **100% Local**: Your database credentials and data never leave your machine. No telemetry, no cloud.
+Whether you are a beginner who doesn't know SQL, or a senior developer who wants to save time, VerbaDB makes database management fast, readable and safe.
 
 ---
 
-##  How it Works (Architecture)
+## ✨ Key Features
 
-VerbaDB is split into two main parts:
-
-1. **The Rust Backend (`src-tauri`)**: 
-   - Uses `sqlx` to handle direct, secure connections to your databases.
-   - Performs schema introspection to understand your tables and columns.
-   - Handles secure pagination and executes queries natively.
-   - Stores connection pools safely in memory.
-2. **The React Frontend (`src`)**: 
-   - Renders the AG Grid.
-   - Contains the **NLP Translator**. The translator breaks down your English sentences into column names, values, and actions, converting them safely into SQL queries before sending them to Rust.
+- 🧠 **Natural Language Commands** — Type `delete 13` or `set salary of 13 to 5000` instead of SQL.
+- 📊 **Excel-Like Grid** — Powered by AG Grid with server-side pagination (50 rows per page), so tables with millions of rows load instantly.
+- 🛡️ **Safety Guards** — Deleting or updating by a name that matches more than one row is blocked. Use the primary key instead.
+- 🔐 **Built-in Hashing** — Hash a single password or an entire column with Argon2id, bcrypt, scrypt, PBKDF2, SHA-2, SHA-3, BLAKE2/3 and more.
+- ⏪ **SQL Undo / Redo** — Command-driven changes can be reversed. Deleting a row builds an exact `INSERT` to restore it.
+- 🔎 **Database Search** — Search across every column; results open in a popup with the primary key highlighted.
+- 🌗 **GitHub Themes** — Native-feeling GitHub Dark / Light modes, switchable from every screen.
+- 🔌 **Multi-Database Support** — PostgreSQL, MySQL / MariaDB, SQLite, and any Postgres/MySQL URL via Custom Connection.
+- 🔒 **100% Local** — Credentials and data never leave your machine.
 
 ---
 
-##  Installation (For Regular Users)
+## ✅ What Has Been Built So Far
 
-You don't need to know how to code to use VerbaDB. 
+A quick overview of the current state of VerbaDB:
 
-1. Go to the **[Releases](../../releases)** tab on the right side of this page.
-2. Download the installer for your operating system:
-   - **Linux**: `.AppImage` (Universal) or `.deb` (Ubuntu/Debian)
-   - **Windows**: `.msi` or `.exe`
-   - **macOS**: `.dmg`
-3. Install, launch, agree to the terms, and connect your database!
+| Area | Status |
+|---|---|
+| Connection screen (4 engines + custom URL) | ✅ Working |
+| Terms & Conditions gate before login | ✅ Working |
+| Reject T&C → closes the app | ✅ Working |
+| Per-engine login form (Postgres / MySQL / SQLite / Custom URL) | ✅ Working |
+| Custom URL auto-fills host, port, user, password, database | ✅ Working |
+| Theme toggle (pill switch) on every screen | ✅ Working |
+| GitHub Dark / Light theme applied to the grid | ✅ Working |
+| Table tabs at the bottom of the workspace | ✅ Working |
+| Server-side pagination (50 rows per page) | ✅ Working |
+| Search across all columns (max 20 results) | ✅ Working |
+| Search popup highlights the primary key | ✅ Working |
+| Command bar with natural-language parser | ✅ Working |
+| Add / update / delete rows | ✅ Working |
+| Add / drop columns | ✅ Working |
+| Raw SQL pass-through (`select`, `alter`) | ✅ Working |
+| Safety guards (duplicate names, zero rows, PK required) | ✅ Working |
+| Undo / Redo with SQL history | ✅ Working |
+| Debug console with executed SQL + row count | ✅ Working |
+| Guide modal | ✅ Working |
+| Hashing engine (`src/utils/hashing.ts`) | ✅ Working |
+| `hash <col> of <target> to <value>` | ✅ Working |
+| `hash all <col> with <algo>` (requires PK) | ✅ Working |
+| SQLite, PostgreSQL, MySQL/MariaDB introspection | ✅ Working |
+| App icon (Turtle logo generated via `tauri icon`) | ✅ Working |
 
-> **⚠️ WARNING:** VerbaDB executes raw SQL. **If you delete your database while running a command using this app, we are not responsible for it.** Always create a backup of your database before performing destructive operations.
+> **⚠️ Important:** Inline grid cell edits are **not automatically persisted**. Double-clicking a cell lets you type, but the change is discarded when you switch tabs or reconnect. To persist edits, use the **command bar** (see Command Reference below).
+
+---
+
+## ⚙️ How it Works (Architecture)
+
+1. **Rust Backend (`src-tauri`)**
+   - Uses `sqlx` for direct connections to PostgreSQL, MySQL and SQLite.
+   - Introspects `information_schema` / `PRAGMA` to learn tables and columns.
+   - Runs all queries, returns affected row counts, and powers pagination.
+   - Connection pools are kept in memory, keyed by the connection config.
+
+2. **React Frontend (`src`)**
+   - Renders the AG Grid and bottom table tabs.
+   - Contains the **NLP Translator** (`parseInstruction`), which splits your sentence into a column, a value and a target row.
+   - Contains the **Hashing Engine** (`src/utils/hashing.ts`), powered by `@noble/hashes` and `bcryptjs`.
+
+---
+
+## 📦 Installation (For Regular Users)
+
+1. Open the **[Releases](../../releases)** tab.
+2. Download the installer for your OS:
+   - **Linux** — `.AppImage` (universal) or `.deb` (Ubuntu/Debian)
+   - **Windows** — `.msi` or `.exe`
+   - **macOS** — `.dmg`
+3. Install, launch, accept the Terms & Conditions, and connect to your database.
+
+> **⚠️ WARNING:** VerbaDB executes raw SQL. **If you delete your database while running a command using this app, we are not responsible for it.** Always create a backup before destructive operations.
+
+---
+
+## 💻 Getting Started (For Developers)
+
+### Prerequisites
+- [Node.js](https://nodejs.org/) v18+
+- [Rust](https://www.rust-lang.org/tools/install) via `rustup`
+- [Tauri Prerequisites](https://tauri.app/v1/guides/getting-started/prerequisites)
+
+### Setup
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/nirbhayxd/VerbaDB.git
+
+# 2. Enter the project
+cd VerbaDB
+
+# 3. Install frontend dependencies
+npm install
+
+# 3b. Install hashing dependencies (required by src/utils/hashing.ts)
+npm i @noble/hashes bcryptjs
+
+# 4. Run in development mode
+npm run tauri dev
