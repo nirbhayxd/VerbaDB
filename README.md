@@ -40,7 +40,7 @@ Whether you are a beginner who doesn't know SQL, or a senior developer who wants
 
 ---
 
-## ⚙️ How it Works (Architecture)
+##  How it Works (Architecture)
 
 VerbaDB is split into two main parts:
 
