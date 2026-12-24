@@ -1,0 +1,134 @@
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -33,7 +33,7 @@
+     try { window.open(url, "_blank"); } catch { /* ignore */ }
+   }
+ };
+-type SqlHistory = { label: string, undoQueries: string[], redoQueries: string[], schemaChange?: boolean, undoFrom?: number, redoFrom?: number, sensitive?: boolean };
++type SqlHistory = { label: string, undoQueries: string[], redoQueries: string[], schemaChange?: boolean, undoFrom?: number, redoFrom?: number, sensitive?: boolean, undoSelect?: string, redoSelect?: string };
+ 
+ class StepError extends Error {
+   index: number;
+@@ -171,6 +171,7 @@
+   const [showDebug, setShowDebug] = useState(false);
+   const [showGuide, setShowGuide] = useState(false);
+   const debugEndRef = useRef<HTMLDivElement>(null);
++  const keepHistoryRef = useRef(false);
+ 
+   useEffect(() => {
+     if (showDebug) debugEndRef.current?.scrollIntoView({ behavior: "smooth" });
+@@ -269,8 +270,12 @@
+       fetchTableData(activeTable, 0, pageSize, "");
+       setSearchText("");
+       setIsSearchOpen(false);
+-      setUndoStack([]);
+-      setRedoStack([]);
++      if (keepHistoryRef.current) {
++        keepHistoryRef.current = false; // the table was only renamed: keep Undo / Redo
++      } else {
++        setUndoStack([]);
++        setRedoStack([]);
++      }
+     }
+   }, [activeTable?.name, isConnected]);
+ 
+@@ -381,7 +386,10 @@
+     const fetched = await invoke<Table[]>("connect", { config: cfg });
+     setTables(fetched);
+     const same = fetched.find(t => t.name === tableName);
+-    if (same) setActiveTable(same);
++    if (same) {
++      if (activeTable && activeTable.name !== same.name) keepHistoryRef.current = true;
++      setActiveTable(same);
++    }
+     return same;
+   };
+ 
+@@ -413,7 +421,7 @@
+     try {
+       const table = activeTable;
+       const pk = table.columns.find(c => c.is_primary_key)?.name || null;
+-      const parsed: Intent = parseCommand(command, { table: table.name, columns: table.columns, engine });
++      const parsed: Intent = parseCommand(command, { table: table.name, columns: table.columns, engine, tables: tables.map(t => t.name) });
+       const resolved = await resolveHashes(parsed);
+       const intent: Intent = resolved.intent;
+       const hashNotes = resolved.notes;
+@@ -552,7 +560,7 @@
+         });
+ 
+         if (rows.length === 0) {
+-          throw new Error("No matching record found. Nothing was changed.");
++          throw new Error(intent.kind === "update" && intent.emptyMsg ? intent.emptyMsg : "No matching record found. Nothing was changed.");
+         }
+ 
+         // several rows share the name / id: let the user pick ONE
+@@ -626,6 +634,14 @@
+             const lits: Record<string, string> = {};
+             for (const st of intent.sets) {
+               if (st.literal !== undefined) { lits[st.col] = st.literal; continue; }
++              if (st.fn) {
++                const cur = row[st.col];
++                if (cur === null || cur === undefined) { lits[st.col] = "NULL"; continue; }
++                const txt = String(cur);
++                const next = st.fn === "upper" ? txt.toUpperCase() : st.fn === "lower" ? txt.toLowerCase() : st.fn === "ltrim" ? txt.replace(/^ +/, "") : st.fn === "rtrim" ? txt.replace(/ +$/, "") : txt.replace(/^ +| +$/g, "");
++                lits[st.col] = sqlLit(next);
++                continue;
++              }
+               const old = row[st.col];
+               if (old === null || old === undefined || Number.isNaN(Number(old))) {
+                 throw new Error(`Can't change ${st.col}: its current value is empty or not a number.`);
+@@ -668,6 +684,18 @@
+         schemaChange = true;
+       }
+ 
++      // ---------------- RENAME TABLE ----------------
++      else if (intent.kind === "renameTable") {
++        const back = `ALTER TABLE ${intent.to} RENAME TO ${intent.table};`;
++        await logAndExecute(sqlQuery);
++        setUndoStack(prev => [...prev, { label: sqlQuery, undoQueries: [back], redoQueries: [sqlQuery], schemaChange: true, undoSelect: intent.table, redoSelect: intent.to }]);
++        setRedoStack([]);
++        await refreshSchema(intent.to);
++        setCommandOutput({ type: "success", msg: `Executed on DB: ${sqlQuery}` });
++        setCommand("");
++        return;
++      }
++
+       // ---------------- RENAME COLUMN ----------------
+       else if (intent.kind === "renameColumn") {
+         undoQueries = [`ALTER TABLE ${table.name} RENAME COLUMN ${intent.to} TO ${intent.from};`];
+@@ -753,7 +781,7 @@
+   };
+ 
+   // Runs statements in order, starting at `from`. If one fails, throws a StepError so the user can retry from that step.
+-  const applyHistory = async (queries: string[], from: number, schemaChange?: boolean, sensitive?: boolean) => {
++  const applyHistory = async (queries: string[], from: number, schemaChange?: boolean, sensitive?: boolean, select?: string) => {
+     if (!activeTable) return 0;
+     let missed = 0;
+     for (let i = from; i < queries.length; i++) {
+@@ -765,7 +793,7 @@
+       }
+     }
+     let target: Table = activeTable;
+-    if (schemaChange) target = (await refreshSchema(activeTable.name)) ?? activeTable;
++    if (schemaChange) target = (await refreshSchema(select ?? activeTable.name)) ?? activeTable;
+     fetchTableData(target, page, pageSize, "");
+     return missed;
+   };
+@@ -775,7 +803,7 @@
+     const item = undoStack[undoStack.length - 1];
+ 
+     try {
+-      const missed = await applyHistory(item.undoQueries, item.undoFrom ?? 0, item.schemaChange, item.sensitive);
++      const missed = await applyHistory(item.undoQueries, item.undoFrom ?? 0, item.schemaChange, item.sensitive, item.undoSelect);
+       setUndoStack(prev => prev.slice(0, -1));
+       setRedoStack(prev => [...prev, { ...item, undoFrom: 0 }]);
+       setCommandOutput({
+@@ -800,7 +828,7 @@
+     const item = redoStack[redoStack.length - 1];
+ 
+     try {
+-      await applyHistory(item.redoQueries, item.redoFrom ?? 0, item.schemaChange, item.sensitive);
++      await applyHistory(item.redoQueries, item.redoFrom ?? 0, item.schemaChange, item.sensitive, item.redoSelect);
+       setRedoStack(prev => prev.slice(0, -1));
+       setUndoStack(prev => [...prev, { ...item, redoFrom: 0 }]);
+       setCommandOutput({ type: "success", msg: `Re-applied: ${item.label}` });
