@@ -94,7 +94,7 @@ export default function GuideContent({ c }: { c: Colors }) {
     <div>
       <div style={{ marginBottom: "24px", padding: "12px 14px", background: c.bg, border: `1px solid ${c.border}`, borderRadius: "8px", fontSize: "13px", color: c.textMuted, lineHeight: 1.8 }}>
         <strong style={{ color: c.text }}>In this guide:</strong> 1 Basics · 2 Viewing &amp; searching · 3 Conditions · 4 Adding rows · 5 Updating ·
-        6 Deleting · 7 Same-name rows · 8 "All" &amp; bulk changes · 9 Columns · 10 Hashing &amp; salting · 11 Undo &amp; Redo · 12 Safety · 13 Cheat sheet · 14 Messages · 15 Limits
+        6 Deleting · 7 Same-name rows · 8 "All" &amp; bulk changes · 9 Tables &amp; columns · 10 Cleaning up data · 11 Hashing &amp; salting · 12 Undo &amp; Redo · 13 Safety · 14 Cheat sheet · 15 Messages · 16 Limits
       </div>
 
       {/* ---------- 1 ---------- */}
@@ -347,7 +347,7 @@ export default function GuideContent({ c }: { c: Colors }) {
       </Section>
 
       {/* ---------- 9 ---------- */}
-      <Section id="g-columns" title="9. Adding, removing and renaming columns">
+      <Section id="g-columns" title="9. Tables and columns">
         <P><strong>Add a column</strong>: <Code>add column</Code>, then the name, then an optional type.</P>
         <Table
           head={["You type", "What happens"]}
@@ -378,6 +378,16 @@ export default function GuideContent({ c }: { c: Colors }) {
         />
         <P><strong>Drop a column</strong>: <Code>drop column city</Code> (also <Code>delete column</Code> / <Code>remove column</Code>). A warning appears first. VerbaDB saves every value so <strong>Undo recreates the column with its values</strong>.</P>
         <P><strong>Rename a column</strong>: <Code>rename column city to town</Code> or <Code>rename city to town</Code>.</P>
+        <P><strong>Rename the open table</strong>: <Code>rename table employees to staff</Code>, <Code>rename this table to staff</Code> or <Code>rename employees to staff</Code>.</P>
+        <List
+          items={[
+            <>Only the table that is open can be renamed. To rename another table, open its tab first.</>,
+            <>The new name uses letters, numbers and underscores. Two or three words become one name: <Code>team members</Code> → <Code>team_members</Code>.</>,
+            <>A name that another table already uses is refused.</>,
+            <>Undo renames it back, and your Undo history stays intact. The tab at the bottom updates by itself.</>,
+            <>Other software that still uses the old table name will need updating.</>,
+          ]}
+        />
         <List
           items={[
             <>The primary key column and a table's only column cannot be dropped.</>,
@@ -388,8 +398,55 @@ export default function GuideContent({ c }: { c: Colors }) {
         />
       </Section>
 
-      {/* ---------- 10 HASHING ---------- */}
-      <Section id="g-hash" title="10. Hashing, salting and verifying">
+      {/* ---------- 10 CLEAN-UP ---------- */}
+      <Section id="g-clean" title="10. Cleaning up data">
+        <P><strong>Uppercase, lowercase and trim a text column</strong></P>
+        <Table
+          head={["You type", "What happens"]}
+          rows={[
+            [<Code>uppercase first_name</Code>, "Every value in the column becomes CAPITALS. Also: make first_name uppercase, convert first_name to uppercase."],
+            [<Code>lowercase email</Code>, "Every value becomes small letters. Also: lower email."],
+            [<Code>trim email</Code>, "Removes spaces at the start and end. Also: trim spaces in email, remove spaces from email."],
+            [<><Code>ltrim email</Code> / <Code>rtrim email</Code></>, "Removes spaces only at the start (left) or only at the end (right)."],
+            [<Code>uppercase first_name of 3</Code>, "Just one row. Also: set city of 3 to uppercase."],
+            [<Code>lowercase email where city is paris</Code>, "Only the rows that match a condition."],
+            [<Code>uppercase first_name and city</Code>, "Several columns in one command."],
+          ]}
+        />
+        <List
+          items={[
+            <>Only values that would <strong>actually change</strong> are touched. If everything is already uppercase you get "Nothing to change", and nothing is written.</>,
+            <>A whole column (or many rows) shows the red warning with the exact count first, like any other many-row change. One row picked by ID or name runs straight away.</>,
+            <>Undo puts every old value back. Like other many-row changes, this needs a primary key and is limited to 2,000 changed rows.</>,
+            <>These work on <strong>text</strong> columns only. Trim removes ordinary spaces, not tabs or line breaks.</>,
+            <>To store the word itself, quote it: <Code>set city of 3 to "uppercase"</Code>.</>,
+            <><Code>lower salary by 10%</Code> still means "decrease the salary", because salary is a number column.</>,
+          ]}
+        />
+        <P><strong>Find and remove duplicates</strong></P>
+        <Table
+          head={["You type", "What happens"]}
+          rows={[
+            [<Code>find duplicates in email</Code>, "Shows every row whose email appears more than once, grouped together. Also: show duplicate emails, list duplicates of email."],
+            [<Code>count duplicates in email</Code>, "How many rows share their email with another row. Also: how many duplicate emails."],
+            [<Code>find duplicates in first_name and city</Code>, "Rows that match on the combination of both columns."],
+            [<Code>find duplicate rows</Code>, "Rows that are identical in every column except the ID."],
+            [<Code>find duplicates in email where city is paris</Code>, "Only compare the rows that match a condition."],
+            [<Code>delete duplicates in email</Code>, "Keeps the first copy (lowest ID) and deletes the extra ones, after a red warning that shows how many."],
+          ]}
+        />
+        <List
+          items={[
+            <>Capital letters are ignored in text columns, so <Code>SARA@x.com</Code> and <Code>sara@x.com</Code> count as the same.</>,
+            <>Empty (NULL) values are never treated as duplicates of each other.</>,
+            <>Deleting duplicates needs a primary key so VerbaDB knows which copy to keep. It is undoable like any other delete.</>,
+            <>Tip: run <Code>trim</Code> and <Code>lowercase</Code> on the column first. Hidden spaces and capitals often hide duplicates, and then <Code>find duplicates</Code> shows more.</>,
+          ]}
+        />
+      </Section>
+
+      {/* ---------- 11 HASHING ---------- */}
+      <Section id="g-hash" title="11. Hashing, salting and verifying">
         <P>
           A <strong>hash</strong> is a one-way fingerprint of a value. It is what you should store instead of a real password: the original text can't be read back from it, but you can check
           later whether a typed password matches. VerbaDB can create hashes while you add or change rows, convert a whole column of plain text into hashes, and verify a password against a stored hash.
@@ -495,7 +552,7 @@ export default function GuideContent({ c }: { c: Colors }) {
       </Section>
 
       {/* ---------- 10 ---------- */}
-      <Section id="g-undo" title="11. Undo and Redo">
+      <Section id="g-undo" title="12. Undo and Redo">
         <P>Use the curved arrows at the top left, or type <Code>undo</Code> / <Code>redo</Code>.</P>
         <Table
           head={["Action", "Undo does"]}
@@ -520,7 +577,7 @@ export default function GuideContent({ c }: { c: Colors }) {
       </Section>
 
       {/* ---------- 11 ---------- */}
-      <Section id="g-safety" title="12. Built-in safety rules">
+      <Section id="g-safety" title="13. Built-in safety rules">
         <Table
           head={["Situation", "What VerbaDB does"]}
           rows={[
@@ -540,7 +597,7 @@ export default function GuideContent({ c }: { c: Colors }) {
       </Section>
 
       {/* ---------- 12 ---------- */}
-      <Section id="g-cheat" title="13. Cheat sheet">
+      <Section id="g-cheat" title="14. Cheat sheet">
         <Table
           head={["I want to...", "Type"]}
           rows={[
@@ -560,6 +617,12 @@ export default function GuideContent({ c }: { c: Colors }) {
             ["Add a column", <Code>add column city varchar(100)</Code>],
             ["Rename a column", <Code>rename column city to town</Code>],
             ["Remove a column", <Code>drop column city</Code>],
+            ["Rename a table", <Code>rename table employees to staff</Code>],
+            ["Find duplicate emails", <Code>find duplicates in email</Code>],
+            ["Remove duplicate emails", <Code>delete duplicates in email</Code>],
+            ["Capitalise a column", <Code>uppercase first_name</Code>],
+            ["Make a column lowercase", <Code>lowercase email</Code>],
+            ["Remove stray spaces", <Code>trim email</Code>],
             ["Store a password safely", <Code>set password of 20 to hash "secret" with argon2id</Code>],
             ["Hash a whole column", <Code>hash all passwords with bcrypt</Code>],
             ["Check a password", <Code>verify password of 20 is "secret"</Code>],
@@ -569,7 +632,7 @@ export default function GuideContent({ c }: { c: Colors }) {
       </Section>
 
       {/* ---------- 13 ---------- */}
-      <Section id="g-errors" title="14. Messages you may see">
+      <Section id="g-errors" title="15. Messages you may see">
         <Table
           head={["Message", "What it means / what to do"]}
           rows={[
@@ -582,6 +645,11 @@ export default function GuideContent({ c }: { c: Colors }) {
             ["Safety Block: ...", "VerbaDB refused to protect your data. The message says why. Nothing was changed."],
             ["0 rows were changed", "The row matched but the value was already the same."],
             ["... is the primary key", "ID columns cannot be changed or dropped from here."],
+            ["Nothing to change: every value in ... is already uppercase", "Every value already looks like that. Nothing was written."],
+            ["... isn't a text column, so I can't uppercase it", "Uppercase, lowercase and trim only work on text columns."],
+            ["Duplicates of which column?", <>Name the column: <Code>find duplicates in email</Code>.</>],
+            ["A table called \"x\" already exists", "Pick a different name for the table."],
+            ["\"x\" is a different table", "Open that table's tab at the bottom first, then rename it."],
             ["Which hashing algorithm?", <>Name one: <Code>hash "secret" with bcrypt</Code>.</>],
             ["... creates and stores its own random salt", "Remove the salt option. bcrypt, argon2, scrypt and pbkdf2 salt automatically."],
             ["... needs a key", <>HMAC needs: <Code>with hmac sha256 key "my-key"</Code>.</>],
@@ -595,11 +663,11 @@ export default function GuideContent({ c }: { c: Colors }) {
       </Section>
 
       {/* ---------- 14 ---------- */}
-      <Section id="g-limits" title="15. What is not supported yet">
+      <Section id="g-limits" title="16. What is not supported yet">
         <List
           items={[
             <>Raw SQL that changes data. Only plain-English commands and read-only <Code>select</Code> statements are accepted.</>,
-            <>Creating, renaming or dropping tables and databases, joins, and commands that span more than one table.</>,
+            <>Creating or dropping tables and databases, joins, and commands that span more than one table. (Renaming the open table is supported.)</>,
             <>Changing a column's type, adding several rows in one command, and editing the primary key.</>,
             <>Reversible encryption (AES and similar). Hashing is one-way by design.</>,
             <>One command changes one table. Updates can set several columns at once.</>,
