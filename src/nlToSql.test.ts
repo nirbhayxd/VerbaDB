@@ -237,5 +237,140 @@ ok("please undo", "undo");
 ok("redo", "redo");
 ok("go back", "undo");
 
+/* ---------- HASHING ---------- */
+const ucols = [
+  { name: "id", data_type: "integer", is_primary_key: true },
+  { name: "username", data_type: "text", is_primary_key: false },
+  { name: "password", data_type: "text", is_primary_key: false },
+  { name: "password_salt", data_type: "text", is_primary_key: false },
+  { name: "email", data_type: "text", is_primary_key: false },
+  { name: "token", data_type: "text", is_primary_key: false },
+  { name: "age", data_type: "integer", is_primary_key: false },
+];
+const us: Ctx = { table: "users", columns: ucols, engine: "postgres" };
+function hs(input: string, expectedSql: string, check: (spec: any) => boolean, ctx: Ctx = us) {
+  try {
+    const it: any = parseCommand(input, ctx);
+    const spec = it.hashes ? it.hashes[0] : it.spec;
+    if (it.sql === expectedSql && spec && check(spec)) pass++;
+    else { fail++; failures.push(`✗ "${input}"\n    expected: ${expectedSql}\n    got:      ${it.sql}  ${JSON.stringify(spec)}`); }
+  } catch (e) { fail++; failures.push(`✗ "${input}" threw: ${(e as Error).message}`); }
+}
+hs("set password of 13 to hash secret123 with bcrypt", "UPDATE users SET password = __VBHASH_0__ WHERE id = 13;", (s) => s.algo === "bcrypt" && s.plain === "secret123" && !s.salt);
+hs('set password of 13 to hash "my secret" with argon2id', "UPDATE users SET password = __VBHASH_0__ WHERE id = 13;", (s) => s.algo === "argon2id" && s.plain === "my secret");
+hs("set password of 13 to hash secret with sha256 salted", "UPDATE users SET password = __VBHASH_0__, password_salt = __VBSALT_0__ WHERE id = 13;", (s) => s.algo === "sha256" && s.salt.mode === "random" && s.saltColumn === "password_salt");
+hs("set password of 13 to hash secret with sha256 and salt", "UPDATE users SET password = __VBHASH_0__, password_salt = __VBSALT_0__ WHERE id = 13;", (s) => s.saltColumn === "password_salt");
+hs('set password of 13 to secret hashed with sha512 salt suffix pepper "x"', "UPDATE users SET password = __VBHASH_0__, password_salt = __VBSALT_0__ WHERE id = 13;", (s) => s.algo === "sha512" && s.salt.position === "suffix" && s.pepper === "x");
+hs("set password of 13 to sha256(secret)", "UPDATE users SET password = __VBHASH_0__ WHERE id = 13;", (s) => s.algo === "sha256" && s.plain === "secret");
+hs("set password of 13 to hash(secret, md5)", "UPDATE users SET password = __VBHASH_0__ WHERE id = 13;", (s) => s.algo === "md5");
+hs("add username sara password hash secret with bcrypt", "INSERT INTO users (username, password) VALUES ('sara', __VBHASH_0__);", (s) => s.algo === "bcrypt");
+hs("add username sara password hash secret with sha256 and salt email a@b.com", "INSERT INTO users (username, password, password_salt, email) VALUES ('sara', __VBHASH_0__, __VBSALT_0__, 'a@b.com');", (s) => s.saltColumn === "password_salt");
+hs("set token of 13 to hash abc with sha256 salted", "UPDATE users SET token = __VBHASH_0__ WHERE id = 13;", (s) => s.salt && !s.saltColumn);
+hs('set password of 13 to hash abc with hmac sha256 key "k"', "UPDATE users SET password = __VBHASH_0__ WHERE id = 13;", (s) => s.algo === "hmac-sha256" && s.key === "k");
+hs("set password of 13 to hash abc with blowfish", "UPDATE users SET password = __VBHASH_0__ WHERE id = 13;", (s) => s.algo === "bcrypt");
+hs("set password of 13 to hash abc with sha256 and salt and pepper \"z\"", "UPDATE users SET password = __VBHASH_0__, password_salt = __VBSALT_0__ WHERE id = 13;", (s) => s.pepper === "z" && s.salt);
+hs("set password of 13 to hash abc with md5 salt length 24", "UPDATE users SET password = __VBHASH_0__, password_salt = __VBSALT_0__ WHERE id = 13;", (s) => s.salt.length === 24);
+hs("hash password of 13 with bcrypt cost 10", "HASH password OF users WHERE id = 13 USING bcrypt", (s) => s.cost === 10 && s.plain === undefined);
+hs("hash all passwords with argon2id memory 64mb iterations 3", "HASH password OF users WHERE 1 = 1 USING argon2id", (s) => s.memory === 65536 && s.iterations === 3);
+hs("hash password where email contains gmail with sha256 salted", "HASH password OF users WHERE LOWER(email) LIKE '%gmail%' USING sha256", (s) => s.saltColumn === "password_salt");
+hs("hash password of sara with pbkdf2 iterations 100000", "HASH password OF users WHERE LOWER(username) = 'sara' USING pbkdf2-sha256", (s) => s.iterations === 100000);
+hs("hash password of 13 with sha3 256", "HASH password OF users WHERE id = 13 USING sha3-256", (s) => s.algo === "sha3-256");
+hs("hash password of 13 with bcrypt rounds 11", "HASH password OF users WHERE id = 13 USING bcrypt", (s) => s.cost === 11);
+hs("hash password of 13 with pbkdf2 sha512 rounds 5000", "HASH password OF users WHERE id = 13 USING pbkdf2-sha512", (s) => s.iterations === 5000);
+function vf(input: string, check: (i: any) => boolean) {
+  try { const it: any = parseCommand(input, us); if (it.kind === "verify" && check(it)) pass++; else { fail++; failures.push(`✗ "${input}" bad verify intent ${JSON.stringify(it)}`); } }
+  catch (e) { fail++; failures.push(`✗ "${input}" threw: ${(e as Error).message}`); }
+}
+vf("verify password of 13 is secret123", (i) => i.plain === "secret123" && i.where === "id = 13" && i.saltColumn === "password_salt");
+vf('check password of sara matches "my pass" with bcrypt', (i) => i.plain === "my pass" && i.algo === "bcrypt");
+vf('verify password of 13 is abc pepper "p"', (i) => i.pepper === "p");
+vf("validate password of 13 equals abc with sha256 salt suffix", (i) => i.algo === "sha256" && i.saltPosition === "suffix");
+const hbad = (input: string, re: RegExp) => bad(input, re, us);
+hbad("set password of 13 to hash secret", /Which hashing algorithm/);
+hbad("set age of 13 to hash abc with sha256", /can't store a hash/);
+hbad("set password of 13 to hash abc with bcrypt salted", /creates and stores its own random salt/);
+hbad("set password of 13 to hash abc with hmac sha256", /needs a key/);
+hbad("set password to hash abc with bcrypt for all", /same hash and salt/);
+hbad("hash password with bcrypt", /Which rows/);
+hbad("hash age of 13 with bcrypt", /can't store a hash/);
+hbad("hash id of 13 with bcrypt", /primary key/);
+hbad("hash password of 13", /Which hashing algorithm/);
+hbad("verify password of 13", /Say the password to check/);
+hbad("set password of 13 to hash abc with sha256 cost 5", /no cost settings/);
+hbad("set username of 13 to hash browns", /put the whole value in quotes/);
+hbad("hash foo of 13 with bcrypt", /don't see a column called "foo"/);
+hbad("set password of 13 to hash abc with bcrypt memory 5", /only has a cost setting/);
+hbad("set password of 13 to hash abc with sha256 key k", /only used by HMAC/);
+
+/* ---------- RENAME TABLE / DUPLICATES / UPPERCASE-LOWERCASE-TRIM ---------- */
+const ecols = [
+  { name: "emp_id", data_type: "integer", is_primary_key: true },
+  { name: "first_name", data_type: "text", is_primary_key: false },
+  { name: "email", data_type: "text", is_primary_key: false },
+  { name: "salary", data_type: "numeric", is_primary_key: false },
+  { name: "city", data_type: "text", is_primary_key: false },
+];
+const ex: Ctx = { table: "employees", columns: ecols, engine: "postgres", tables: ["employees", "users"] };
+const exMy: Ctx = { ...ex, engine: "mysql" };
+const tb = (input: string, expected: string, scope?: string, ctx: Ctx = ex) => ok(input, expected, ctx, scope);
+const tbad = (input: string, re: RegExp, ctx: Ctx = ex) => bad(input, re, ctx);
+
+tb("rename table employees to staff", "ALTER TABLE employees RENAME TO staff;");
+tb("rename this table to staff", "ALTER TABLE employees RENAME TO staff;");
+tb("rename table to staff", "ALTER TABLE employees RENAME TO staff;");
+tb("rename employees to staff", "ALTER TABLE employees RENAME TO staff;");
+tb("rename table employees to team members", "ALTER TABLE employees RENAME TO team_members;");
+tbad("rename table users to x", /different table/);
+tbad("rename table pets to x", /don't see a table called "pets"/);
+tbad("rename table employees to users", /already exists/);
+tbad("rename table employees to Users", /already exists/);
+tbad("rename table employees to employees", /already called/);
+tbad("rename table employees to 1bad", /can't be a table name/);
+tbad("rename table employees", /Say the new name/);
+tb("rename column city to town", "ALTER TABLE employees RENAME COLUMN city TO town;");
+
+const UP = "UPDATE employees SET first_name = UPPER(first_name) WHERE first_name IS NOT NULL AND first_name <> UPPER(first_name);";
+tb("uppercase first_name", UP, "set");
+tb("make first_name uppercase", UP, "set");
+tb("convert first_name to uppercase", UP, "set");
+tb("uppercase all names", UP, "set");
+tb("lowercase email", "UPDATE employees SET email = LOWER(email) WHERE email IS NOT NULL AND email <> LOWER(email);", "set");
+tb("lower email", "UPDATE employees SET email = LOWER(email) WHERE email IS NOT NULL AND email <> LOWER(email);", "set");
+tb("convert email to lowercase", "UPDATE employees SET email = LOWER(email) WHERE email IS NOT NULL AND email <> LOWER(email);", "set");
+tb("trim email", "UPDATE employees SET email = TRIM(email) WHERE email IS NOT NULL AND email <> TRIM(email);", "set");
+tb("trim spaces in city", "UPDATE employees SET city = TRIM(city) WHERE city IS NOT NULL AND city <> TRIM(city);", "set");
+tb("remove spaces from first_name", "UPDATE employees SET first_name = TRIM(first_name) WHERE first_name IS NOT NULL AND first_name <> TRIM(first_name);", "set");
+tb("ltrim email", "UPDATE employees SET email = LTRIM(email) WHERE email IS NOT NULL AND email <> LTRIM(email);", "set");
+tb("trim left email", "UPDATE employees SET email = LTRIM(email) WHERE email IS NOT NULL AND email <> LTRIM(email);", "set");
+tb("rtrim city", "UPDATE employees SET city = RTRIM(city) WHERE city IS NOT NULL AND city <> RTRIM(city);", "set");
+tb("uppercase first_name of 3", "UPDATE employees SET first_name = UPPER(first_name) WHERE (first_name IS NOT NULL AND first_name <> UPPER(first_name)) AND (emp_id = 3);", "single");
+tb("set city of 3 to uppercase", "UPDATE employees SET city = UPPER(city) WHERE (city IS NOT NULL AND city <> UPPER(city)) AND (emp_id = 3);", "single");
+tb("uppercase first_name where city is paris", "UPDATE employees SET first_name = UPPER(first_name) WHERE (first_name IS NOT NULL AND first_name <> UPPER(first_name)) AND (LOWER(city) = 'paris');", "set");
+tb("uppercase first_name and city", "UPDATE employees SET first_name = UPPER(first_name), city = UPPER(city) WHERE (first_name IS NOT NULL AND first_name <> UPPER(first_name)) OR (city IS NOT NULL AND city <> UPPER(city));", "set");
+tb("lowercase email", "UPDATE employees SET email = LOWER(email) WHERE email IS NOT NULL AND CAST(email AS BINARY) <> CAST(LOWER(email) AS BINARY);", "set", exMy);
+tbad("uppercase salary", /isn't a text column/);
+tbad("uppercase emp_id", /isn't a text column|primary key/);
+tbad("uppercase", /uppercase which column/);
+tbad("trim", /trim which column/);
+tb("lower salary by 10% for all", "UPDATE employees SET salary = salary * 0.9 WHERE 1 = 1;");   // "lower" still means decrease for number columns
+
+const DUPE_IN = "SELECT LOWER(email) FROM employees WHERE email IS NOT NULL GROUP BY LOWER(email) HAVING COUNT(*) > 1";
+const FIND_EMAIL = `SELECT * FROM employees WHERE email IS NOT NULL AND LOWER(email) IN (${DUPE_IN}) ORDER BY LOWER(email), emp_id LIMIT 200;`;
+tb("find duplicates in email", FIND_EMAIL);
+tb("show duplicate emails", FIND_EMAIL);
+tb("list duplicates of email", FIND_EMAIL);
+tb("find dupes in email", FIND_EMAIL);
+tb("count duplicates in email", `SELECT COUNT(*) AS duplicate_rows FROM employees WHERE email IS NOT NULL AND LOWER(email) IN (${DUPE_IN});`);
+tb("how many duplicate emails", `SELECT COUNT(*) AS duplicate_rows FROM employees WHERE email IS NOT NULL AND LOWER(email) IN (${DUPE_IN});`);
+tb("find duplicates in first_name and city", "SELECT * FROM employees WHERE first_name IS NOT NULL AND city IS NOT NULL AND (LOWER(first_name), LOWER(city)) IN (SELECT LOWER(first_name), LOWER(city) FROM employees WHERE first_name IS NOT NULL AND city IS NOT NULL GROUP BY LOWER(first_name), LOWER(city) HAVING COUNT(*) > 1) ORDER BY LOWER(first_name), LOWER(city), emp_id LIMIT 200;");
+tb("find duplicates in salary", "SELECT * FROM employees WHERE salary IS NOT NULL AND salary IN (SELECT salary FROM employees WHERE salary IS NOT NULL GROUP BY salary HAVING COUNT(*) > 1) ORDER BY salary, emp_id LIMIT 200;");
+tb("find duplicates in email where city is paris", "SELECT * FROM employees WHERE email IS NOT NULL AND (LOWER(city) = 'paris') AND LOWER(email) IN (SELECT LOWER(email) FROM employees WHERE email IS NOT NULL AND (LOWER(city) = 'paris') GROUP BY LOWER(email) HAVING COUNT(*) > 1) ORDER BY LOWER(email), emp_id LIMIT 200;");
+const DEL_EMAIL = "DELETE FROM employees WHERE email IS NOT NULL AND emp_id NOT IN (SELECT keep_id FROM (SELECT MIN(emp_id) AS keep_id FROM employees WHERE email IS NOT NULL GROUP BY LOWER(email)) AS keepers);";
+tb("delete duplicates in email", DEL_EMAIL, "set");
+tb("remove duplicate emails", DEL_EMAIL, "set");
+tbad("find duplicates", /Duplicates of which column/);
+tbad("delete duplicates", /Duplicates of which column/);
+tbad("find duplicates in nothing_here", /Duplicates of which column/);
+
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail) { console.log("\n" + failures.join("\n")); process.exit(1); }
