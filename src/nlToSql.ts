@@ -12,9 +12,10 @@ import { canonicalAlgo, isFastAlgo, isHmacAlgo, isSlowAlgo, type SaltSpec } from
 
 export type Engine = "postgres" | "mysql" | "sqlite";
 export type Col = { name: string; data_type: string; is_primary_key: boolean };
-export type Ctx = { table: string; columns: Col[]; engine: Engine };
+export type Ctx = { table: string; columns: Col[]; engine: Engine; tables?: string[] };
 
-export type SetItem = { col: string; literal?: string; mult?: number; add?: number };
+export type TextFn = "upper" | "lower" | "trim" | "ltrim" | "rtrim";
+export type SetItem = { col: string; literal?: string; mult?: number; add?: number; fn?: TextFn };
 
 /** A hash the app still has to compute. The SQL contains the placeholders __VBHASH_<id>__ / __VBSALT_<id>__. */
 export type HashSpec = {
@@ -38,7 +39,8 @@ export type Intent =
   | { kind: "redo" }
   | { kind: "select"; sql: string; title: string }
   | { kind: "insert"; table: string; columns: string[]; values: string[]; sql: string; hashes?: HashSpec[] }
-  | { kind: "update"; table: string; sets: SetItem[]; where: string; scope: "single" | "set"; sql: string; hashes?: HashSpec[] }
+  | { kind: "update"; table: string; sets: SetItem[]; where: string; scope: "single" | "set"; sql: string; hashes?: HashSpec[]; emptyMsg?: string }
+  | { kind: "renameTable"; table: string; to: string; sql: string }
   | { kind: "hashColumn"; table: string; col: string; where: string; scope: "single" | "set"; spec: HashSpec; sql: string }
   | {
       kind: "verify"; table: string; col: string; where: string; plain: string; sql: string;
@@ -566,7 +568,7 @@ const ARITH_UP = new Set(["increase", "raise", "boost", "bump", "grow", "hike", 
 const ARITH_DOWN = new Set(["decrease", "reduce", "lower", "cut", "subtract", "deduct", "decrement", "discount"]);
 const ARITH_MULT: Record<string, number> = { double: 2, triple: 3, halve: 0.5 };
 const DELETE_V = new Set(["delete", "remove", "erase", "drop", "clear", "wipe", "purge", "truncate", "destroy", "discard"]);
-const ALL_VERBS = [...SELECT_V, ...INSERT_V, ...UPDATE_V, ...ARITH_UP, ...ARITH_DOWN, ...Object.keys(ARITH_MULT), ...DELETE_V, "rename", "undo", "redo", "hash", "verify", "validate"];
+const ALL_VERBS = [...SELECT_V, ...INSERT_V, ...UPDATE_V, ...ARITH_UP, ...ARITH_DOWN, ...Object.keys(ARITH_MULT), ...DELETE_V, "rename", "undo", "redo", "hash", "verify", "validate", "uppercase", "lowercase", "trim", "ltrim", "rtrim"];
 
 const EXAMPLES =
   `Try: "show all", "add first_name sara salary 4500", "set salary of 13 to 5000", "delete 13", "add column city text", or open the Guide for every command.`;
@@ -624,6 +626,15 @@ function parseCommandInner(text: string, ctx: Ctx): Intent {
   if (first === "verify" || first === "validate") return parseVerify(ctx, toks.slice(1));
   if ((first === "check" || first === "test" || first === "compare") && toks.some((t) => t.k === "word" && ["matches", "match", "against", "correct", "valid"].includes(t.l)))
     return parseVerify(ctx, toks.slice(1));
+
+  // duplicates: "find duplicates in email", "delete duplicates in email"
+  if ((SELECT_V.has(first) || DELETE_V.has(first)) && toks.some((t) => t.k === "word" && DUP_WORDS.test(t.l))) {
+    return parseDuplicates(ctx, toks, DELETE_V.has(first) ? "delete" : "find");
+  }
+
+  // text clean-up: "uppercase first_name", "make city lowercase", "trim email"
+  const fn = detectTextFn(ctx, toks, first);
+  if (fn) return parseTextFn(ctx, toks, fn);
 
   if (INSERT_V.has(first) && first !== "new") {
     let k = 1;
@@ -1174,8 +1185,11 @@ function parseAddColumn(ctx: Ctx, toks: Tok[]): Intent {
 
 function parseRename(ctx: Ctx, toks: Tok[]): Intent {
   let i = 0;
-  if (toks[i]?.l === "table") throw new ParseError("Renaming tables isn't supported yet. Rename columns with: rename column old to new.");
+  while (toks[i]?.k === "word" && ["this", "the", "current"].includes(toks[i].l)) i++;
+  if (toks[i]?.l === "table") return parseRenameTable(ctx, toks.slice(i + 1));
   if (toks[i]?.l === "column" || toks[i]?.l === "field") i++;
+  // "rename employees to staff": the first word is the current table, not a column
+  if (i === 0 && toks[0] && toks[0].k === "word" && norm(toks[0].raw) === norm(ctx.table) && !colAt(ctx, toks, 0)) return parseRenameTable(ctx, toks);
   const c = colAt(ctx, toks, i);
   if (!c) {
     const w = toks[i]?.raw;
@@ -1504,4 +1518,173 @@ function parseVerify(ctx: Ctx, toks: Tok[]): Intent {
   const sc = opts.saltColumn ?? autoSaltColumn(ctx, found.col);
   if (sc) intent.saltColumn = sc;
   return intent;
+}
+
+
+/* =====================================================
+   RENAME TABLE:  rename table employees to staff   |   rename this table to staff
+===================================================== */
+function validTableName(ctx: Ctx, raw: string): string {
+  const name = raw.trim().replace(/\s+/g, "_");
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) throw new ParseError(`"${raw}" can't be a table name. Use letters, numbers and underscores, starting with a letter.`);
+  if (name.length > 60) throw new ParseError("That table name is too long.");
+  if (norm(name) === norm(ctx.table)) throw new ParseError(`The table is already called ${ctx.table}.`);
+  if ((ctx.tables ?? []).some((t) => t.toLowerCase() === name.toLowerCase())) throw new ParseError(`A table called "${name}" already exists.`);
+  return name;
+}
+
+function parseRenameTable(ctx: Ctx, toks: Tok[]): Intent {
+  let i = 0;
+  // an explicit current name must be the table that is open
+  if (toks[i] && toks[i].k === "word" && toks[i].l !== "to" && toks[i].l !== "as") {
+    const named = toks[i].raw;
+    if (norm(named) !== norm(ctx.table)) {
+      const known = (ctx.tables ?? []).some((t) => norm(t) === norm(named));
+      throw new ParseError(known
+        ? `"${named}" is a different table. Open its tab at the bottom first, then rename it.`
+        : `I don't see a table called "${named}". Open tables: ${(ctx.tables ?? [ctx.table]).join(", ")}.`);
+    }
+    i++;
+  }
+  if (!(toks[i]?.l === "to" || toks[i]?.l === "as")) throw new ParseError(`Say the new name: rename table ${ctx.table} to <new name>.`);
+  i++;
+  const nameToks = toks.slice(i).filter((t) => t.k === "word" || t.k === "str" || t.k === "num");
+  if (nameToks.length === 0) throw new ParseError("What should the new table name be?");
+  if (nameToks.length > 3) throw new ParseError("That table name has too many words. Use 1 to 3 words.");
+  const to = validTableName(ctx, nameToks.map((t) => t.raw).join(" "));
+  return { kind: "renameTable", table: ctx.table, to, sql: `ALTER TABLE ${ctx.table} RENAME TO ${to};` };
+}
+
+/* =====================================================
+   TEXT CLEAN-UP:  uppercase / lowercase / trim a column
+===================================================== */
+const TF_KEYWORDS: Record<string, TextFn> = { uppercase: "upper", upcase: "upper", upper: "upper", lowercase: "lower", lowcase: "lower", lower: "lower", trim: "trim", trimmed: "trim", ltrim: "ltrim", rtrim: "rtrim", strip: "trim" };
+const TF_SKIP = new Set(["all", "the", "to", "into", "as", "in", "of", "from", "on", "for", "whitespace", "spaces", "space", "blanks", "values", "value", "column", "columns", "every", "each", "make", "convert", "change", "set", "turn", "transform", "update", "text", "case", "trailing", "leading", "both", "sides", "side", "left", "right", "extra", "remove", "delete", "clean", "up", "cleanup", "names"]);
+
+function detectTextFn(ctx: Ctx, toks: Tok[], first: string): TextFn | null {
+  const hasBy = toks.some((t) => t.k === "word" && t.l === "by");
+  if (first === "lower" && hasBy) return null; // "lower salary by 10%" is arithmetic
+  if (first === "lower" && !toks.slice(1).some((_, k) => { const c = colAt(ctx, toks, k + 1); return !!c && kindOf(c.col) === "text"; })) return null;
+  if (TF_KEYWORDS[first]) {
+    const fn = TF_KEYWORDS[first];
+    if (fn === "trim") {
+      const words = toks.map((t) => (t.k === "word" ? t.l : ""));
+      if (words.some((w) => w === "left" || w === "leading")) return "ltrim";
+      if (words.some((w) => w === "right" || w === "trailing")) return "rtrim";
+    }
+    return fn;
+  }
+  // "make city uppercase", "convert email to lowercase", "set city of 3 to uppercase"
+  if (["make", "convert", "change", "set", "turn", "transform", "update", "put"].includes(first)) {
+    for (let k = 1; k < toks.length; k++) {
+      const t = toks[k];
+      if (t.k !== "word" || !["uppercase", "lowercase", "upper", "lower"].includes(t.l)) continue;
+      const prev = toks[k - 1]?.l;
+      if (k === toks.length - 1 || prev === "to" || prev === "into" || prev === "as") return TF_KEYWORDS[t.l];
+    }
+  }
+  // "remove spaces from names" means trim, not delete
+  if (DELETE_V.has(first) && toks.some((t) => t.k === "word" && ["spaces", "space", "whitespace", "blanks"].includes(t.l)) && toks.some((_, k) => !!colAt(ctx, toks, k))) return "trim";
+  return null;
+}
+
+function parseTextFn(ctx: Ctx, toks: Tok[], fn: TextFn): Intent {
+  const cols: Col[] = [];
+  const leftover: Tok[] = [];
+  const startAt = TF_KEYWORDS[toks[0].l] ? 1 : 0;
+  const dropWord = (t: Tok) => t.k === "word" && (TF_SKIP.has(t.l) || !!TF_KEYWORDS[t.l]);
+  for (let i = startAt; i < toks.length; ) {
+    const t0 = toks[i];
+    // everything after "where / of / for ..." describes WHICH rows, not which columns
+    if (t0.k === "word" && ["where", "whose", "when", "if", "whenever", "of", "for"].includes(t0.l) && cols.length > 0) {
+      leftover.push(...toks.slice(i + 1).filter((t) => !dropWord(t)));
+      break;
+    }
+    const c = colAt(ctx, toks, i);
+    if (c) { if (!cols.includes(c.col)) cols.push(c.col); i += c.len; continue; }
+    const t = toks[i];
+    if (t.k === "word" && (TF_SKIP.has(t.l) || TF_KEYWORDS[t.l] || t.l === "and" || t.l === "comma")) { i++; continue; }
+    if (t.k === "comma") { i++; continue; }
+    leftover.push(t); i++;
+  }
+  const word = { upper: "uppercase", lower: "lowercase", trim: "trim", ltrim: "trim", rtrim: "trim" }[fn];
+  if (cols.length === 0) throw new ParseError(`${word} which column? Example: ${word} ${(nameCol(ctx) || ctx.columns[0]).name}. Columns: ${colList(ctx)}.`);
+  for (const c of cols) {
+    if (kindOf(c) !== "text") throw new ParseError(`${c.name} isn't a text column, so I can't ${word} it.`);
+    if (c.is_primary_key) throw new ParseError(`${c.name} is the primary key. It can't be changed with a command.`);
+  }
+  const fnName = { upper: "UPPER", lower: "LOWER", trim: "TRIM", ltrim: "LTRIM", rtrim: "RTRIM" }[fn];
+  // only rows that would actually change are touched, so "nothing to do" is detected and Undo stays small
+  const neq = (c: string, e: string) => (ctx.engine === "mysql" ? `CAST(${c} AS BINARY) <> CAST(${e} AS BINARY)` : `${c} <> ${e}`);
+  const changed = cols.map((c) => `(${c.name} IS NOT NULL AND ${neq(c.name, `${fnName}(${c.name})`)})`);
+  const changedSql = changed.length === 1 ? changed[0].slice(1, -1) : changed.join(" OR ");
+  let where = changedSql;
+  let scope: "single" | "set" = "set";
+  if (leftover.length) {
+    const cr = parseCond(ctx, leftover);
+    if (!cr.empty) { where = `(${changedSql}) AND (${cr.sql})`; scope = cr.scope; }
+  }
+  const sets: SetItem[] = cols.map((c) => ({ col: c.name, fn }));
+  const done = { upper: "uppercase", lower: "lowercase", trim: "trimmed", ltrim: "trimmed", rtrim: "trimmed" }[fn];
+  return {
+    kind: "update", table: ctx.table, sets, where, scope,
+    sql: `UPDATE ${ctx.table} SET ${cols.map((c) => `${c.name} = ${fnName}(${c.name})`).join(", ")} WHERE ${where};`,
+    emptyMsg: `Nothing to change: every value in ${cols.map((c) => c.name).join(" and ")}${leftover.length ? " for those rows" : ""} is already ${done}.`,
+  };
+}
+
+/* =====================================================
+   DUPLICATES:  find duplicates in email   |   delete duplicates in email
+===================================================== */
+const DUP_WORDS = /^(duplicates?|duplicated|dupes?|dups?)$/;
+const DUP_SKIP = new Set(["find", "show", "list", "get", "display", "search", "view", "see", "fetch", "give", "me", "all", "the", "in", "of", "on", "for", "by", "rows", "row", "records", "record", "entries", "entry", "same", "with", "having", "that", "have", "has", "are", "is", "there", "any", "do", "we", "count", "how", "many", "number", "delete", "remove", "erase", "drop", "clear", "purge", "keep", "first", "oldest", "check", "a", "an", "among", "between", "values", "value", "column", "columns", "table", "and", "or", "where", "whose", "who", "which"]);
+
+function parseDuplicates(ctx: Ctx, toks: Tok[], mode: "find" | "delete"): Intent {
+  const cols: Col[] = [];
+  const leftover: Tok[] = [];
+  let wantsRows = false, counting = false;
+  for (let i = 0; i < toks.length; ) {
+    const t = toks[i];
+    const l = t.k === "word" ? t.l : "";
+    if (l === "count" || (l === "how" && toks[i + 1]?.l === "many") || (l === "number" && toks[i + 1]?.l === "of")) counting = true;
+    if (l === "where" || l === "whose" || (l === "with" && colAt(ctx, toks, i + 1) && hasOpAt(toks, i + 1 + (colAt(ctx, toks, i + 1) as { len: number }).len))) {
+      leftover.push(...toks.slice(i + 1)); break;
+    }
+    const c = colAt(ctx, toks, i);
+    if (c) { if (!cols.includes(c.col)) cols.push(c.col); i += c.len; continue; }
+    if (l && (DUP_WORDS.test(l) || DUP_SKIP.has(l))) { if (l === "rows" || l === "records" || l === "row" || l === "record" || l === "entries") wantsRows = true; i++; continue; }
+    if (t.k === "comma") { i++; continue; }
+    leftover.push(t); i++;
+  }
+  const pk = pkCol(ctx);
+  if (cols.length === 0 && wantsRows) {
+    for (const c of ctx.columns) if (!c.is_primary_key) cols.push(c);
+  }
+  if (cols.length === 0) throw new ParseError(`Duplicates of which column? Example: find duplicates in ${(ctx.columns.find((c) => /mail/i.test(c.name)) || nameCol(ctx) || ctx.columns[0]).name}. Or say "find duplicate rows" to compare every column. Columns: ${colList(ctx)}.`);
+  const keys = cols.map((c) => (kindOf(c) === "text" ? `LOWER(${c.name})` : c.name));
+  const keyList = keys.join(", ");
+  const tuple = keys.length === 1 ? keys[0] : `(${keyList})`;
+  const notNull = cols.map((c) => `${c.name} IS NOT NULL`).join(" AND ");
+  let extra = "";
+  if (leftover.length) {
+    const cr = parseCond(ctx, leftover);
+    if (!cr.empty) extra = ` AND (${cr.sql})`;
+  }
+  const base = `${notNull}${extra}`;
+  const inner = `SELECT ${keyList} FROM ${ctx.table} WHERE ${base} GROUP BY ${keyList} HAVING COUNT(*) > 1`;
+  const what = cols.map((c) => c.name).join(" + ");
+
+  if (mode === "delete") {
+    if (!pk) throw new ParseError("Deleting duplicates needs a primary key, so VerbaDB can tell which copy to keep. This table has none.");
+    const where = `${base} AND ${pk.name} NOT IN (SELECT keep_id FROM (SELECT MIN(${pk.name}) AS keep_id FROM ${ctx.table} WHERE ${base} GROUP BY ${keyList}) AS keepers)`;
+    return { kind: "delete", table: ctx.table, where, scope: "set", sql: `DELETE FROM ${ctx.table} WHERE ${where};` };
+  }
+  const title = `Duplicates in ${what}`;
+  if (counting) {
+    return { kind: "select", title, sql: `SELECT COUNT(*) AS duplicate_rows FROM ${ctx.table} WHERE ${base} AND ${tuple} IN (${inner});` };
+  }
+  return {
+    kind: "select", title,
+    sql: `SELECT * FROM ${ctx.table} WHERE ${base} AND ${tuple} IN (${inner}) ORDER BY ${keyList}${pk ? `, ${pk.name}` : ""} LIMIT 200;`,
+  };
 }
